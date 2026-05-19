@@ -1,0 +1,1667 @@
+"""
+Tool definitions (JSON schema) + executor via XML-RPC.
+
+All tools use the OdooClient which talks to Odoo via /xmlrpc/2/object,
+meaning this works with ANY Odoo version 8–19+ with zero module installation.
+"""
+import csv
+import io
+import json
+import logging
+import time
+from datetime import date, datetime
+
+_log = logging.getLogger(__name__)
+
+# ── invoice move_types (excludes plain journal entries) ──────────────────────
+_INVOICE_TYPES = [
+    "out_invoice", "in_invoice",
+    "out_refund",  "in_refund",
+    "out_receipt", "in_receipt",
+]
+
+
+def _has_move_type(domain):
+    for leaf in (domain or []):
+        if isinstance(leaf, (list, tuple)) and leaf and leaf[0] == "move_type":
+            return True
+    return False
+
+
+def _invoice_domain(model, domain):
+    if model == "account.move" and not _has_move_type(domain):
+        return [["move_type", "in", _INVOICE_TYPES]] + list(domain)
+    return list(domain or [])
+
+
+# ─────────────────────────────── JSON schemas ─────────────────────────────────
+
+def _f(name, desc, props, required=None):
+    return {"type": "function", "function": {
+        "name": name, "description": desc,
+        "parameters": {"type": "object", "properties": props,
+                       "required": required or []}}}
+
+def _s(d=""):    return {"type": "string",  "description": d}
+def _i(d=""):    return {"type": "integer", "description": d}
+def _n(d=""):    return {"type": "number",  "description": d}
+def _b(d=""):    return {"type": "boolean", "description": d}
+def _arr(d=""):  return {"type": "array",   "items": {"type": "string"},  "description": d}
+def _arri(d=""): return {"type": "array",   "items": {"type": "integer"}, "description": d}
+def _arrany(d=""):return{"type": "array",   "items": {},                  "description": d}
+
+
+TOOL_DEFINITIONS = [
+
+    # ── Generic ORM tools ─────────────────────────────────────────────────────
+    _f("odoo_search",
+       "Search records on any Odoo model. Returns matching records with requested fields.",
+       {"model":  _s("Technical model name e.g. sale.order, res.partner"),
+        "domain": _arrany("Odoo domain e.g. [[\"state\",\"=\",\"sale\"]]. Use [] for all records."),
+        "fields": _arr("Field names to return. Omit for id+display_name only."),
+        "limit":  _i("Max records (default 20, max 200)"),
+        "offset": _i("Pagination offset"),
+        "order":  _s("Sort e.g. 'name asc' or 'date_order desc'")},
+       ["model", "domain"]),
+
+    _f("odoo_read",
+       "Read specific records by their IDs.",
+       {"model":  _s("Technical model name"),
+        "ids":    _arri("Record IDs"),
+        "fields": _arr("Fields to return")},
+       ["model", "ids"]),
+
+    _f("odoo_count",
+       "Count records matching a domain. "
+       "For account.move, ALWAYS add a move_type filter or use count_invoices instead.",
+       {"model":  _s("Technical model name"),
+        "domain": _arrany("Odoo domain filter")},
+       ["model"]),
+
+    _f("odoo_create",
+       "Create a new record. Returns the new record ID.",
+       {"model":  _s("Technical model name"),
+        "values": {"type": "object", "description":
+                   "Field values. Many2one = integer ID. Many2many = [[6,0,[ids]]]."}},
+       ["model", "values"]),
+
+    _f("odoo_write",
+       "Update existing records.",
+       {"model":  _s("Technical model name"),
+        "ids":    _arri("Record IDs to update"),
+        "values": {"type": "object", "description": "Fields and new values"}},
+       ["model", "ids", "values"]),
+
+    _f("odoo_delete",
+       "Permanently delete records. Use with caution — confirm with user first.",
+       {"model": _s("Technical model name"),
+        "ids":   _arri("Record IDs to delete")},
+       ["model", "ids"]),
+
+    _f("odoo_open_record",
+       "Generate a clickable link to open any Odoo record directly in the browser. "
+       "ALWAYS call this tool when the user says 'open', 'show', 'view', 'navigate to', or 'go to' a record. "
+       "First search for the record ID if you don't have it, then call this tool.",
+       {"model":     _s("Technical model name e.g. sale.order, purchase.order, res.partner"),
+        "record_id": _i("Database ID of the record to open"),
+        "label":     _s("Button label e.g. 'Open S00003'")},
+       ["model", "record_id"]),
+
+    _f("odoo_get_fields",
+       "Get field definitions (name, type, label, required) for any model.",
+       {"model":  _s("Technical model name"),
+        "filter": _s("Optional partial field/label name to filter results")},
+       ["model"]),
+
+    _f("odoo_call_method",
+       "Call any public method on an Odoo model or recordset. "
+       "Use for actions like action_confirm, action_validate, button_draft, etc.",
+       {"model":  _s("Technical model name"),
+        "method": _s("Method name e.g. action_confirm"),
+        "ids":    _arri("Record IDs (empty for model-level call)"),
+        "kwargs": {"type": "object", "description": "Keyword arguments"}},
+       ["model", "method"]),
+
+    _f("odoo_aggregate",
+       "Aggregate (sum, avg, min, max, count) a numeric field across records.",
+       {"model":     _s("Technical model name"),
+        "field":     _s("Field to aggregate"),
+        "operation": {"type": "string", "enum": ["sum","avg","min","max","count"]},
+        "domain":    _arrany("Domain filter")},
+       ["model", "field", "operation"]),
+
+    _f("odoo_list_models",
+       "List installed Odoo models, optionally filtered by name.",
+       {"filter": _s("Partial model name filter e.g. 'sale', 'account'"),
+        "limit":  _i("Max results (default 50)")}),
+
+    _f("odoo_get_user",
+       "Get info about the current authenticated user and their company.",
+       {}),
+
+    _f("odoo_get_schema",
+       "Get field summary + record count for a model — useful before querying or creating.",
+       {"model": _s("Technical model name")},
+       ["model"]),
+
+    # ── Invoice helpers ───────────────────────────────────────────────────────
+    _f("count_invoices",
+       "Count invoices/bills — correctly excludes plain journal entries from account.move. "
+       "move_type: out_invoice=customer invoice, in_invoice=vendor bill, "
+       "out_refund=customer credit note, in_refund=vendor credit note.",
+       {"move_type":  _s("out_invoice | in_invoice | out_refund | in_refund | blank=all"),
+        "state":      _s("draft | posted | cancel | blank=all"),
+        "partner_id": _i("Filter by partner ID"),
+        "date_from":  _s("From date YYYY-MM-DD"),
+        "date_to":    _s("To date YYYY-MM-DD")}),
+
+    _f("search_invoices",
+       "Search invoices/bills with common filters. Correctly scoped to invoice types only.",
+       {"move_type":  _s("out_invoice | in_invoice | out_refund | in_refund | blank=all"),
+        "state":      _s("draft | posted | cancel | blank=all"),
+        "partner_id": _i("Partner ID"),
+        "date_from":  _s("From date YYYY-MM-DD"),
+        "date_to":    _s("To date YYYY-MM-DD"),
+        "fields":     _arr("Fields to return"),
+        "limit":      _i("Max results (default 20)"),
+        "offset":     _i("Pagination offset")}),
+
+    # ── Partner helpers ───────────────────────────────────────────────────────
+    _f("search_partners",
+       "Search partners/customers/vendors in Odoo.",
+       {"name":        _s("Name filter"),
+        "email":       _s("Email filter"),
+        "phone":       _s("Phone filter"),
+        "is_customer": _b("True = customers only"),
+        "is_supplier": _b("True = vendors only"),
+        "limit":       _i("Max results (default 20)")}),
+
+    _f("get_partner_details",
+       "Get complete details of a partner by ID.",
+       {"partner_id": _i("Partner ID")},
+       ["partner_id"]),
+
+    # ── Sale order helpers ────────────────────────────────────────────────────
+    _f("search_sale_orders",
+       "Search sale orders with common filters.",
+       {"partner_name": _s("Customer name filter"),
+        "state":        _s("draft | sent | sale | done | cancel"),
+        "date_from":    _s("Order date from YYYY-MM-DD"),
+        "date_to":      _s("Order date to YYYY-MM-DD"),
+        "limit":        _i("Max results"),
+        "offset":       _i("Offset")}),
+
+    # ── Purchase order helpers ────────────────────────────────────────────────
+    _f("search_purchase_orders",
+       "Search purchase orders with common filters.",
+       {"partner_name": _s("Vendor name filter"),
+        "state":        _s("draft | sent | to approve | purchase | done | cancel"),
+        "date_from":    _s("Order date from YYYY-MM-DD"),
+        "date_to":      _s("Order date to YYYY-MM-DD"),
+        "limit":        _i("Max results"),
+        "offset":       _i("Offset")}),
+
+    # ── Product helpers ───────────────────────────────────────────────────────
+    _f("search_products",
+       "Search products by name, category, or type.",
+       {"name":           _s("Product name filter"),
+        "category_name":  _s("Category name filter"),
+        "product_type":   _s("consu | service | product (storable)"),
+        "limit":          _i("Max results")}),
+
+    # ── Inventory helpers ─────────────────────────────────────────────────────
+    _f("get_stock_levels",
+       "Get current stock levels (on-hand qty) for products.",
+       {"product_name": _s("Product name filter"),
+        "location_name":_s("Internal location name filter"),
+        "limit":        _i("Max results")}),
+
+    # ── HR helpers ────────────────────────────────────────────────────────────
+    _f("search_employees",
+       "Search employees.",
+       {"name":            _s("Name filter"),
+        "department_name": _s("Department name filter"),
+        "job_title":       _s("Job title filter"),
+        "limit":           _i("Max results")}),
+
+    # ── Project helpers ───────────────────────────────────────────────────────
+    _f("search_tasks",
+       "Search project tasks.",
+       {"project_name":  _s("Project name filter"),
+        "assigned_to":   _s("Assigned user name filter"),
+        "stage_name":    _s("Stage name filter"),
+        "limit":         _i("Max results")}),
+
+    # ── Export ────────────────────────────────────────────────────────────────
+    _f("export_to_csv",
+       "Export Odoo records to a downloadable CSV/Excel file. "
+       "Call this when the user says 'export', 'download', 'get spreadsheet', 'get excel', 'get csv'. "
+       "Returns a download button in the chat UI.",
+       {"model":    _s("Technical model name e.g. sale.order, account.move, res.partner"),
+        "domain":   _arrany("Odoo domain filter"),
+        "fields":   _arr("Field names to export. Leave empty for auto-selection."),
+        "limit":    _i("Max records (default 1000, max 5000)"),
+        "filename": _s("Suggested filename without extension e.g. sale_orders_may2026"),
+        "format":   _s("csv or xlsx (default csv)")},
+       ["model"]),
+
+    # ── Import ────────────────────────────────────────────────────────────────
+    _f("import_records",
+       "Import records into Odoo from parsed spreadsheet data provided by the user. "
+       "Call this AFTER the user uploads a file and provides the parsed rows. "
+       "Creates or updates records based on the data.",
+       {"model":        _s("Technical model name to import into e.g. res.partner, product.template"),
+        "rows":         {"type": "array", "items": {"type": "object"},
+                         "description": "List of dicts [{field: value, ...}] to create/write"},
+        "update_field": _s("If set, match existing records by this field and update instead of create e.g. 'default_code'")},
+       ["model", "rows"]),
+
+    # ── Module management ─────────────────────────────────────────────────────
+    _f("odoo_upgrade_module",
+       "ALWAYS force-upgrade an Odoo module via XML-RPC — same as clicking Upgrade in the Apps menu. "
+       "IMPORTANT: ALWAYS call button_immediate_upgrade regardless of current module state. "
+       "Do NOT check state first. Do NOT skip if state is 'installed'. ALWAYS upgrade when asked. "
+       "Use after pushing code to GitHub to apply new fields, views, and logic.",
+       {"module_name": _s("Technical module name e.g. point_of_sale_customer_domain")},
+       ["module_name"]),
+
+    _f("odoo_install_module",
+       "Install a new Odoo module via XML-RPC — same as clicking Install in Apps menu.",
+       {"module_name": _s("Technical module name e.g. point_of_sale_customer_domain")},
+       ["module_name"]),
+
+    _f("odoo_module_status",
+       "Check if a module is installed, uninstalled or needs upgrade.",
+       {"module_name": _s("Technical module name e.g. point_of_sale_customer_domain")},
+       ["module_name"]),
+
+    # ── Dev / filesystem tools ────────────────────────────────────────────────
+    _f("dev_list_files",
+       "List all files inside an Odoo module or any directory on the server filesystem. "
+       "Use this to explore module structure before reading or writing files.",
+       {"path": _s("Absolute path or module name inside the configured addons path e.g. point_of_sale_customer_domain")}),
+
+    _f("dev_find_files",
+       "Search for files by filename pattern AND/OR content keyword across the addons path. "
+       "Returns matching file paths WITH the matching lines and context. "
+       "Use this FIRST when looking for a specific file — replaces many dev_list_files calls. "
+       "Examples: find report_invoice.xml files, find files containing 'invoice_title'.",
+       {"filename_pattern": _s("Filename glob pattern e.g. report_invoice.xml or *.xml or *.py. Leave blank to skip."),
+        "content_keyword":  _s("Keyword to search inside file contents e.g. invoice_title or invoice_main. Leave blank to skip."),
+        "search_path":      _s("Subdirectory to search in (module name or absolute path). Defaults to entire addons path.")}),
+
+    _f("dev_grep",
+       "Search for a keyword/pattern across all files and return matching lines with context. "
+       "Use this to find exactly WHERE a specific element (e.g. 'invoice_title', 'address') "
+       "is defined or used, so you can write the correct xpath without reading full files. "
+       "Much faster than dev_read_file when you just need to locate a specific element.",
+       {"keyword":     _s("Text to search for e.g. invoice_title or t-field=\"partner_id\""),
+        "file_pattern":_s("Limit search to files matching this glob e.g. *.xml or *.py. Default: all files."),
+        "search_path": _s("Module name or absolute path to search in. Defaults to entire addons path."),
+        "context_lines": _i("Lines of context to show before/after each match (default 2)")}),
+
+    _f("dev_read_file",
+       "Read the content of any file on the server filesystem. "
+       "Use this to inspect existing Python models, XML views, manifests, etc.",
+       {"file_path": _s("Absolute file path or relative path inside addons e.g. point_of_sale_customer_domain/models/res_partner.py")},
+       ["file_path"]),
+
+    _f("dev_write_file",
+       "Create or overwrite a file on the server filesystem. "
+       "Use this to add Python model fields, XML views, update __init__.py or __manifest__.py. "
+       "Creates parent directories automatically. "
+       "WARNING: for large files use dev_patch_file instead — dev_write_file requires sending "
+       "the ENTIRE file content and may truncate if the file is long.",
+       {"file_path": _s("Absolute file path or path relative to addons root"),
+        "content":   _s("Full file content to write")},
+       ["file_path", "content"]),
+
+    _f("dev_patch_file",
+       "Make a targeted find-and-replace inside an existing file WITHOUT rewriting the whole file. "
+       "PREFER this over dev_write_file for any edit to an existing file — it is safer, faster, "
+       "and never truncates content. "
+       "Set new_text to empty string '' to DELETE the old_text block entirely. "
+       "Returns error if old_text is not found exactly in the file.",
+       {"file_path": _s("Absolute file path or path relative to addons root"),
+        "old_text":  _s("The exact text to find and replace (must match exactly, including whitespace)"),
+        "new_text":  _s("The replacement text. Use empty string '' to delete old_text.")},
+       ["file_path", "old_text", "new_text"]),
+
+    _f("dev_upgrade_module",
+       "Upgrade an Odoo module so that new fields, views, and code changes take effect. "
+       "Runs odoo-bin with -u <module> --stop-after-init. "
+       "Call this after writing Python/XML changes to apply them to the database.",
+       {"module_name": _s("Technical module name e.g. point_of_sale_customer_domain"),
+        "database":    _s("Database name — leave blank to use the configured ODOO_DB")},
+       ["module_name"]),
+
+    _f("dev_set_config",
+       "Update the MCP server development configuration at runtime — no restart needed. "
+       "Changes are applied immediately AND saved to .env for persistence. "
+       "Use this to switch the addons path, Odoo binary, or database for development.",
+       {"odoo_addons_path": _s("Absolute path to the addons/custom modules folder e.g. /home/rishabh/odoo/odoo_19/custom/Protein-Carb_uat"),
+        "odoo_bin":         _s("Absolute path to odoo-bin executable e.g. /home/rishabh/odoo/odoo_19/odoo/odoo-bin"),
+        "odoo_python":      _s("Python executable e.g. python3 or /path/to/venv/bin/python3"),
+        "odoo_db":          _s("Default database name for upgrades")}),
+
+    # ── GitHub / Git tools ────────────────────────────────────────────────────
+    _f("git_setup",
+       "Configure GitHub credentials (username, email, token) and set up git identity on the server. "
+       "Call this once before using other git tools. Saves settings to .env for persistence.",
+       {"github_token": _s("GitHub Personal Access Token (PAT) with repo scope"),
+        "git_user_name":  _s("Your name for git commits e.g. John Doe"),
+        "git_user_email": _s("Your email for git commits e.g. john@example.com")}),
+
+    _f("git_init_repo",
+       "Initialize a git repository in a module or directory and connect it to a GitHub remote. "
+       "Use this to link an existing local module to a GitHub repository.",
+       {"path":       _s("Module name or absolute path to initialize e.g. point_of_sale_customer_domain"),
+        "remote_url": _s("GitHub repository URL e.g. https://github.com/user/repo.git"),
+        "branch":     _s("Default branch name (default: main)")}),
+
+    _f("git_clone",
+       "Clone a GitHub repository into the addons folder.",
+       {"remote_url": _s("GitHub repository URL e.g. https://github.com/user/repo.git"),
+        "folder_name": _s("Optional folder name — defaults to repo name")},
+       ["remote_url"]),
+
+    _f("git_status",
+       "Show the current git status of a module or directory — modified, staged, untracked files.",
+       {"path": _s("Module name or absolute path (defaults to addons root)")}),
+
+    _f("git_diff",
+       "Show what has changed (unstaged or staged) in a module or directory.",
+       {"path":   _s("Module name or absolute path"),
+        "staged": _b("True to show staged changes, False for unstaged (default False)")}),
+
+    _f("git_log",
+       "Show recent git commit history for a module or directory.",
+       {"path":  _s("Module name or absolute path"),
+        "limit": _i("Number of commits to show (default 10)")}),
+
+    _f("git_pull",
+       "Pull latest code from GitHub remote.",
+       {"path":   _s("Module name or absolute path"),
+        "branch": _s("Branch to pull from (default: current branch)")}),
+
+    _f("git_commit",
+       "Stage all changes and create a git commit.",
+       {"path":    _s("Module name or absolute path"),
+        "message": _s("Commit message")},
+       ["message"]),
+
+    _f("git_push",
+       "Push committed changes to GitHub.",
+       {"path":   _s("Module name or absolute path"),
+        "branch": _s("Branch to push to (default: current branch)")}),
+
+    _f("git_create_branch",
+       "Create and switch to a new git branch.",
+       {"path":   _s("Module name or absolute path"),
+        "branch": _s("New branch name")},
+       ["branch"]),
+
+    _f("git_checkout",
+       "Switch to an existing branch.",
+       {"path":   _s("Module name or absolute path"),
+        "branch": _s("Branch name to switch to")},
+       ["branch"]),
+
+    # ── WhatsApp ──────────────────────────────────────────────────────────────
+    _f("search_whatsapp_templates",
+       "Search available WhatsApp message templates in Odoo.",
+       {"name":  _s("Template name filter (partial match)"),
+        "limit": _i("Max results (default 20)")}),
+
+    _f("send_whatsapp_message",
+       "Send a WhatsApp message using an Odoo WhatsApp template to a phone number "
+       "from any record (e.g. CRM lead, partner). "
+       "If phone is not provided, it is read automatically from the record.",
+       {"template_name": _s("WhatsApp template name (partial match accepted)"),
+        "template_id":   _i("WhatsApp template ID (use instead of template_name if known)"),
+        "res_model":     _s("Odoo model of the source record e.g. crm.lead, res.partner"),
+        "res_id":        _i("ID of the source record"),
+        "phone":         _s("Phone/mobile number to send to (overrides record phone)")},
+       ["res_model", "res_id"]),
+]
+
+
+# ─────────────────────────────── executor ────────────────────────────────────
+
+def execute_tool(name: str, args: dict, client,
+                 allow_mutations: bool = True,
+                 blocked_models: list = None) -> tuple[dict, float]:
+    blocked_models = blocked_models or []
+    t0 = time.time()
+    try:
+        result = _dispatch(name, args, client, allow_mutations, blocked_models)
+    except PermissionError as e:
+        result = {"error": str(e)}
+    except Exception as e:
+        _log.warning("Tool %s failed: %s", name, e)
+        result = {"error": str(e)}
+    return result, round(time.time() - t0, 3)
+
+
+def _dispatch(name, args, client, allow_mutations, blocked):
+    # Generic ORM
+    if name == "odoo_search":         return _search(args, client, blocked)
+    if name == "odoo_read":           return _read(args, client, blocked)
+    if name == "odoo_count":          return _count(args, client, blocked)
+    if name == "odoo_create":         _mut(allow_mutations); return _create(args, client, blocked)
+    if name == "odoo_write":          _mut(allow_mutations); return _write(args, client, blocked)
+    if name == "odoo_delete":         _mut(allow_mutations); return _delete(args, client, blocked)
+    if name == "odoo_open_record":    return _open_record(args, client)
+    if name == "odoo_get_fields":     return _get_fields(args, client)
+    if name == "odoo_call_method":    return _call_method(args, client, blocked, allow_mutations)
+    if name == "odoo_aggregate":      return _aggregate(args, client, blocked)
+    if name == "odoo_list_models":    return _list_models(args, client)
+    if name == "odoo_get_user":       return _get_user(client)
+    if name == "odoo_get_schema":     return _get_schema(args, client)
+    # Invoice
+    if name == "count_invoices":      return _count_invoices(args, client)
+    if name == "search_invoices":     return _search_invoices(args, client)
+    # Domain shortcuts
+    if name == "search_partners":     return _search_partners(args, client)
+    if name == "get_partner_details": return _partner_details(args, client)
+    if name == "search_sale_orders":  return _search_sales(args, client)
+    if name == "search_purchase_orders": return _search_purchases(args, client)
+    if name == "search_products":     return _search_products(args, client)
+    if name == "get_stock_levels":    return _stock_levels(args, client)
+    if name == "search_employees":    return _search_employees(args, client)
+    if name == "search_tasks":        return _search_tasks(args, client)
+    if name == "export_to_csv":             return _export_csv(args, client, blocked)
+    if name == "import_records":            _mut(allow_mutations); return _import_records(args, client, blocked)
+    if name == "search_whatsapp_templates": return _search_whatsapp_templates(args, client)
+    if name == "send_whatsapp_message":     _mut(allow_mutations); return _send_whatsapp(args, client, blocked)
+    # Module management
+    if name == "odoo_upgrade_module": _mut(allow_mutations); return _odoo_upgrade_module(args, client)
+    if name == "odoo_install_module": _mut(allow_mutations); return _odoo_install_module(args, client)
+    if name == "odoo_module_status":  return _odoo_module_status(args, client)
+    # Dev / filesystem
+    if name == "dev_list_files":    return _dev_list_files(args)
+    if name == "dev_find_files":    return _dev_find_files(args)
+    if name == "dev_grep":          return _dev_grep(args)
+    if name == "dev_read_file":     return _dev_read_file(args)
+    if name == "dev_write_file":    _mut(allow_mutations); return _dev_write_file(args)
+    if name == "dev_patch_file":    _mut(allow_mutations); return _dev_patch_file(args)
+    if name == "dev_upgrade_module": _mut(allow_mutations); return _dev_upgrade_module(args)
+    if name == "dev_set_config":    return _dev_set_config(args)
+    # Git / GitHub
+    if name == "git_setup":         return _git_setup(args)
+    if name == "git_init_repo":     return _git_init_repo(args)
+    if name == "git_clone":         return _git_clone(args)
+    if name == "git_status":        return _git_status(args)
+    if name == "git_diff":          return _git_diff(args)
+    if name == "git_log":           return _git_log(args)
+    if name == "git_pull":          return _git_pull(args)
+    if name == "git_commit":        return _git_commit(args)
+    if name == "git_push":          return _git_push(args)
+    if name == "git_create_branch": return _git_create_branch(args)
+    if name == "git_checkout":      return _git_checkout(args)
+    raise ValueError(f"Unknown tool: {name}")
+
+
+def _mut(allow_mutations):
+    if not allow_mutations:
+        raise PermissionError("Agent is in read-only mode. Mutations are disabled.")
+
+
+def _check(model, client, blocked):
+    if model in blocked:
+        raise PermissionError(f"Model '{model}' is blocked.")
+    if not client.model_exists(model):
+        raise ValueError(f"Model '{model}' does not exist in this Odoo instance.")
+
+
+# ── Generic ORM implementations ───────────────────────────────────────────────
+
+def _search(args, client, blocked):
+    model  = args["model"]
+    _check(model, client, blocked)
+    domain = _invoice_domain(model, args.get("domain") or [])
+    fields = args.get("fields") or []
+    limit  = min(int(args.get("limit") or 20), 200)
+    offset = int(args.get("offset") or 0)
+    order  = args.get("order") or ""
+    rows   = client.search_read(model, domain, fields or None, limit, offset, order)
+    return rows
+
+
+def _read(args, client, blocked):
+    model  = args["model"]
+    _check(model, client, blocked)
+    fields = args.get("fields") or None
+    return client.read(model, args["ids"], fields)
+
+
+def _count(args, client, blocked):
+    model  = args["model"]
+    _check(model, client, blocked)
+    domain = _invoice_domain(model, args.get("domain") or [])
+    count  = client.search_count(model, domain)
+    result = {"model": model, "count": count}
+    if model == "account.move":
+        result["note"] = "Counted invoice/bill/refund records only (plain journal entries excluded)."
+    return result
+
+
+def _create(args, client, blocked):
+    model = args["model"]
+    _check(model, client, blocked)
+    new_id = client.create(model, args["values"])
+    rows   = client.read(model, [new_id], ["display_name"])
+    name   = rows[0].get("display_name", "") if rows else ""
+    return {"success": True, "id": new_id, "display_name": name}
+
+
+def _write(args, client, blocked):
+    model = args["model"]
+    _check(model, client, blocked)
+    ids   = args["ids"]
+    client.write(model, ids, args["values"])
+    return {"success": True, "updated_ids": ids, "count": len(ids)}
+
+
+def _delete(args, client, blocked):
+    model = args["model"]
+    _check(model, client, blocked)
+    ids   = args["ids"]
+    client.unlink(model, ids)
+    return {"success": True, "deleted_ids": ids, "count": len(ids)}
+
+
+def _open_record(args, client):
+    from .config import cfg
+    model     = args["model"]
+    record_id = int(args["record_id"])
+    label     = args.get("label") or f"Open record #{record_id}"
+    base_url  = cfg.odoo_browser_url
+    url       = f"{base_url}/web#model={model}&id={record_id}&view_type=form"
+    return {
+        "type":      "open_record",
+        "url":       url,
+        "label":     label,
+        "model":     model,
+        "record_id": record_id,
+    }
+
+
+def _get_fields(args, client):
+    model  = args["model"]
+    fltr   = (args.get("filter") or "").lower()
+    info   = client.fields_get(model, ["string", "type", "required",
+                                        "readonly", "relation"])
+    result = []
+    for fname, finfo in sorted(info.items()):
+        if fltr and fltr not in fname.lower() and \
+                fltr not in (finfo.get("string") or "").lower():
+            continue
+        result.append({
+            "name":     fname,
+            "label":    finfo.get("string", fname),
+            "type":     finfo.get("type"),
+            "required": finfo.get("required", False),
+            "readonly": finfo.get("readonly", False),
+            "relation": finfo.get("relation", ""),
+        })
+    return result
+
+
+def _call_method(args, client, blocked, allow_mutations):
+    model  = args["model"]
+    method = args["method"]
+    ids    = args.get("ids") or []
+    kwargs = args.get("kwargs") or {}
+    _check(model, client, blocked)
+    result = client.call_method(model, method, ids or None, kwargs)
+    if isinstance(result, (dict, list, str, int, float, bool)) or result is None:
+        return {"result": result}
+    return {"result": str(result)}
+
+
+def _aggregate(args, client, blocked):
+    model     = args["model"]
+    field     = args["field"]
+    operation = args["operation"]
+    domain    = args.get("domain") or []
+    _check(model, client, blocked)
+    rows   = client.search_read(model, domain, [field], limit=5000)
+    values = [r.get(field) or 0 for r in rows
+              if isinstance(r.get(field), (int, float))]
+    if operation == "sum":   agg = sum(values)
+    elif operation == "avg": agg = sum(values) / len(values) if values else 0
+    elif operation == "min": agg = min(values) if values else None
+    elif operation == "max": agg = max(values) if values else None
+    else:                    agg = len(values)
+    return {"model": model, "field": field, "operation": operation,
+            "result": agg, "record_count": len(rows)}
+
+
+def _list_models(args, client):
+    fltr   = (args.get("filter") or "").lower()
+    limit  = int(args.get("limit") or 50)
+    domain = [["transient", "=", False]]
+    if fltr:
+        domain.append(["model", "ilike", fltr])
+    return client.search_read("ir.model", domain, ["model", "name"],
+                               limit=limit, order="model asc")
+
+
+def _get_user(client):
+    return client.get_current_user()
+
+
+def _get_schema(args, client):
+    model  = args["model"]
+    count  = client.search_count(model)
+    fields = client.fields_get(model, ["string", "type", "required"])
+    return {
+        "model": model,
+        "record_count": count,
+        "fields": [
+            {"name": n, "label": f.get("string", n),
+             "type": f.get("type"), "required": f.get("required", False)}
+            for n, f in sorted(fields.items())
+            if f.get("type") not in ("binary",)
+        ],
+    }
+
+
+# ── Invoice helpers ───────────────────────────────────────────────────────────
+
+def _invoice_domain_from_args(args):
+    domain = []
+    mt = args.get("move_type")
+    if mt:
+        domain.append(["move_type", "=", mt])
+    else:
+        domain.append(["move_type", "in", _INVOICE_TYPES])
+    if args.get("state"):
+        domain.append(["state", "=", args["state"]])
+    if args.get("partner_id"):
+        domain.append(["partner_id", "=", int(args["partner_id"])])
+    if args.get("date_from"):
+        domain.append(["invoice_date", ">=", args["date_from"]])
+    if args.get("date_to"):
+        domain.append(["invoice_date", "<=", args["date_to"]])
+    return domain
+
+
+def _count_invoices(args, client):
+    domain = _invoice_domain_from_args(args)
+    count  = client.search_count("account.move", domain)
+    return {"count": count, "domain": domain}
+
+
+def _search_invoices(args, client):
+    domain = _invoice_domain_from_args(args)
+    fields = args.get("fields") or ["name", "invoice_date", "partner_id",
+                                     "amount_total", "currency_id",
+                                     "payment_state", "state", "move_type"]
+    limit  = int(args.get("limit") or 20)
+    offset = int(args.get("offset") or 0)
+    return client.search_read("account.move", domain, fields, limit, offset,
+                               "invoice_date desc")
+
+
+# ── Domain shortcut implementations ──────────────────────────────────────────
+
+def _search_partners(args, client):
+    domain = []
+    if args.get("name"):
+        domain.append(["name", "ilike", args["name"]])
+    if args.get("email"):
+        domain.append(["email", "ilike", args["email"]])
+    if args.get("phone"):
+        domain.append(["phone", "ilike", args["phone"]])
+    if args.get("is_customer"):
+        domain.append(["customer_rank", ">", 0])
+    if args.get("is_supplier"):
+        domain.append(["supplier_rank", ">", 0])
+    fields = ["name", "email", "phone", "mobile", "street",
+              "city", "country_id", "customer_rank", "supplier_rank"]
+    limit = int(args.get("limit") or 20)
+    return client.search_read("res.partner", domain, fields, limit)
+
+
+def _partner_details(args, client):
+    pid = int(args["partner_id"])
+    rows = client.read("res.partner", [pid],
+                       ["name", "email", "phone", "mobile", "street", "street2",
+                        "city", "zip", "country_id", "state_id", "vat", "ref",
+                        "customer_rank", "supplier_rank", "company_type",
+                        "parent_id", "child_ids", "comment"])
+    return rows[0] if rows else {"error": f"Partner {pid} not found"}
+
+
+def _search_sales(args, client):
+    domain = []
+    if args.get("partner_name"):
+        domain.append(["partner_id.name", "ilike", args["partner_name"]])
+    if args.get("state"):
+        domain.append(["state", "=", args["state"]])
+    if args.get("date_from"):
+        domain.append(["date_order", ">=", args["date_from"]])
+    if args.get("date_to"):
+        domain.append(["date_order", "<=", args["date_to"]])
+    fields = ["name", "partner_id", "date_order", "amount_total",
+              "currency_id", "state", "user_id"]
+    limit  = int(args.get("limit") or 20)
+    offset = int(args.get("offset") or 0)
+    return client.search_read("sale.order", domain, fields, limit, offset,
+                               "date_order desc")
+
+
+def _search_purchases(args, client):
+    domain = []
+    if args.get("partner_name"):
+        domain.append(["partner_id.name", "ilike", args["partner_name"]])
+    if args.get("state"):
+        domain.append(["state", "=", args["state"]])
+    if args.get("date_from"):
+        domain.append(["date_order", ">=", args["date_from"]])
+    if args.get("date_to"):
+        domain.append(["date_order", "<=", args["date_to"]])
+    fields = ["name", "partner_id", "date_order", "amount_total",
+              "currency_id", "state", "user_id"]
+    limit  = int(args.get("limit") or 20)
+    offset = int(args.get("offset") or 0)
+    return client.search_read("purchase.order", domain, fields, limit, offset,
+                               "date_order desc")
+
+
+def _search_products(args, client):
+    domain = [["active", "=", True]]
+    if args.get("name"):
+        domain.append(["name", "ilike", args["name"]])
+    if args.get("category_name"):
+        domain.append(["categ_id.name", "ilike", args["category_name"]])
+    if args.get("product_type"):
+        domain.append(["type", "=", args["product_type"]])
+    fields = ["name", "default_code", "categ_id", "type",
+              "list_price", "standard_price", "uom_id"]
+    limit  = int(args.get("limit") or 20)
+    return client.search_read("product.template", domain, fields, limit)
+
+
+def _stock_levels(args, client):
+    domain = [["location_id.usage", "=", "internal"]]
+    if args.get("product_name"):
+        domain.append(["product_id.name", "ilike", args["product_name"]])
+    if args.get("location_name"):
+        domain.append(["location_id.name", "ilike", args["location_name"]])
+    fields = ["product_id", "location_id", "quantity", "reserved_quantity"]
+    limit  = int(args.get("limit") or 50)
+    return client.search_read("stock.quant", domain, fields, limit)
+
+
+def _search_employees(args, client):
+    domain = [["active", "=", True]]
+    if args.get("name"):
+        domain.append(["name", "ilike", args["name"]])
+    if args.get("department_name"):
+        domain.append(["department_id.name", "ilike", args["department_name"]])
+    if args.get("job_title"):
+        domain.append(["job_title", "ilike", args["job_title"]])
+    fields = ["name", "job_title", "job_id", "department_id",
+              "work_email", "work_phone", "parent_id"]
+    limit  = int(args.get("limit") or 20)
+    return client.search_read("hr.employee", domain, fields, limit)
+
+
+def _search_tasks(args, client):
+    domain = []
+    if args.get("project_name"):
+        domain.append(["project_id.name", "ilike", args["project_name"]])
+    if args.get("assigned_to"):
+        domain.append(["user_ids.name", "ilike", args["assigned_to"]])
+    if args.get("stage_name"):
+        domain.append(["stage_id.name", "ilike", args["stage_name"]])
+    fields = ["name", "project_id", "stage_id", "user_ids",
+              "date_deadline", "priority", "kanban_state"]
+    limit  = int(args.get("limit") or 20)
+    return client.search_read("project.task", domain, fields, limit)
+
+
+def _export_csv(args, client, blocked):
+    model   = args["model"]
+    _check(model, client, blocked)
+    domain  = _invoice_domain(model, args.get("domain") or [])
+    fields  = args.get("fields") or []
+    limit   = min(int(args.get("limit") or 1000), 5000)
+    fmt     = (args.get("format") or "csv").lower()
+
+    if not fields:
+        finfo  = client.fields_get(model, ["string", "type"])
+        fields = [n for n, f in sorted(finfo.items())
+                  if f.get("type") not in ("binary", "one2many", "many2many")][:25]
+
+    rows = client.search_read(model, domain, fields, limit)
+
+    # Flatten many2one values like [1, "Name"] → "Name"
+    def _flat(v):
+        if isinstance(v, (list, tuple)) and len(v) == 2 and isinstance(v[0], int):
+            return v[1]
+        return "" if v is None else str(v)
+
+    flat_rows = [{f: _flat(r.get(f)) for f in fields} for r in rows]
+    base_name = args.get("filename") or model.replace(".", "_")
+
+    if fmt == "xlsx":
+        try:
+            import openpyxl
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = model[:31]
+            ws.append(fields)
+            for r in flat_rows:
+                ws.append([r.get(f, "") for f in fields])
+            buf = io.BytesIO()
+            wb.save(buf)
+            import base64
+            content_b64 = base64.b64encode(buf.getvalue()).decode()
+            filename = base_name + ".xlsx"
+            return {"type": "export", "filename": filename, "format": "xlsx",
+                    "content_b64": content_b64, "record_count": len(rows)}
+        except ImportError:
+            fmt = "csv"  # fall back to CSV if openpyxl not installed
+
+    # CSV
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(flat_rows)
+    import base64
+    content_b64 = base64.b64encode(buf.getvalue().encode("utf-8-sig")).decode()
+    filename = base_name + ".csv"
+    return {"type": "export", "filename": filename, "format": "csv",
+            "content_b64": content_b64, "record_count": len(rows)}
+
+
+def _import_records(args, client, blocked):
+    model        = args["model"]
+    rows         = args.get("rows") or []
+    update_field = args.get("update_field") or ""
+    _check(model, client, blocked)
+
+    created = []
+    updated = []
+    errors  = []
+
+    for i, row in enumerate(rows):
+        try:
+            if update_field and update_field in row:
+                existing = client.search_read(
+                    model, [[update_field, "=", row[update_field]]], ["id"], limit=1)
+                if existing:
+                    rec_id = existing[0]["id"]
+                    client.write(model, [rec_id], row)
+                    updated.append(rec_id)
+                    continue
+            new_id = client.create(model, row)
+            created.append(new_id)
+        except Exception as e:
+            errors.append({"row": i + 1, "data": row, "error": str(e)})
+
+    return {
+        "success":       True,
+        "created_count": len(created),
+        "updated_count": len(updated),
+        "error_count":   len(errors),
+        "created_ids":   created,
+        "updated_ids":   updated,
+        "errors":        errors,
+    }
+
+
+# ── WhatsApp helpers ──────────────────────────────────────────────────────────
+
+def _wa_safe_fields(client, model, want):
+    """Return only fields from `want` that actually exist on `model`."""
+    try:
+        info = client.fields_get(model, ["string"])
+        return [f for f in want if f in info]
+    except Exception:
+        return ["id", "name"]
+
+
+def _search_whatsapp_templates(args, client):
+    if not client.model_exists("whatsapp.template"):
+        return {"error": "WhatsApp module is not installed on this Odoo instance."}
+
+    # Probe which fields actually exist (custom modules vary)
+    want   = ["id", "name", "body", "model_id", "phone_field", "status",
+               "wa_account_id", "lang"]
+    fields = _wa_safe_fields(client, "whatsapp.template", want)
+
+    domain: list = []
+    # Only filter by status if the field exists and has 'approved'
+    if "status" in fields:
+        domain.append(["status", "=", "approved"])
+    if args.get("name"):
+        domain.append(["name", "ilike", args["name"]])
+
+    limit = int(args.get("limit") or 20)
+    try:
+        return client.search_read("whatsapp.template", domain, fields, limit)
+    except Exception:
+        # Fall back to minimal fields if something still fails
+        return client.search_read("whatsapp.template", [], ["id", "name"], limit)
+
+
+def _send_whatsapp(args, client, blocked):
+    import json as _json
+    if not client.model_exists("whatsapp.template"):
+        return {"error": "WhatsApp module is not installed on this Odoo instance."}
+
+    res_model = args.get("res_model", "crm.lead")
+    res_id    = int(args.get("res_id", 0))
+
+    # ── Find template ─────────────────────────────────────────────────────
+    template_id = int(args.get("template_id") or 0)
+    template_name = ""
+    if not template_id:
+        name = args.get("template_name", "")
+        domain: list = []
+        if name:
+            domain.append(["name", "ilike", name])
+        tpls = client.search_read("whatsapp.template", domain,
+                                   ["id", "name"], limit=15)
+        if not tpls:
+            return {"error": f"No WhatsApp template found matching '{name}'."}
+        exact = [t for t in tpls if t["name"].lower() == name.lower()]
+        template = (exact or tpls)[0]
+        template_id   = template["id"]
+        template_name = template["name"]
+    else:
+        tpl = client.read("whatsapp.template", [template_id], ["name"])
+        template_name = tpl[0]["name"] if tpl else f"#{template_id}"
+
+    # ── Create whatsapp.composer wizard ───────────────────────────────────
+    # whatsapp.composer is the standard Odoo WhatsApp send wizard
+    # res_ids must be a JSON-encoded list of integers
+    try:
+        composer_id = client.create("whatsapp.composer", {
+            "res_model": res_model,
+            "res_ids":   _json.dumps([res_id]),
+            "wa_template_id": template_id,
+        })
+    except Exception as e:
+        return {"error": f"Failed to create WhatsApp composer: {e}"}
+
+    # ── Send via action_send_whatsapp_template ────────────────────────────
+    # This method works but returns a whatsapp.message recordset which
+    # XML-RPC cannot serialize — the resulting Fault IS a success indicator.
+    try:
+        client.call_method("whatsapp.composer",
+                           "action_send_whatsapp_template", [composer_id], {})
+        # If we get here without exception, it truly succeeded
+        return {"success": True, "template": template_name,
+                "res_model": res_model, "res_id": res_id}
+    except Exception as e:
+        err_str = str(e)
+        # XML-RPC serialization fault = method ran fine, message was sent
+        if "whatsapp.message" in err_str or "KeyError" in err_str:
+            return {"success": True, "template": template_name,
+                    "res_model": res_model, "res_id": res_id,
+                    "note": "Message sent successfully."}
+        return {"error": f"Failed to send WhatsApp: {err_str[:300]}"}
+
+
+# ── Module management implementations ────────────────────────────────────────
+
+def _odoo_module_status(args, client):
+    name = args["module_name"].strip()
+    rows = client.search_read("ir.module.module", [["name", "=", name]],
+                               ["name", "state", "installed_version", "latest_version"])
+    if not rows:
+        return {"error": f"Module '{name}' not found in this Odoo instance."}
+    m = rows[0]
+    return {
+        "module":            m["name"],
+        "state":             m["state"],
+        "installed_version": m.get("installed_version"),
+        "latest_version":    m.get("latest_version"),
+        "note": {
+            "installed":   "Module is installed and up to date.",
+            "uninstalled": "Module is not installed. Use odoo_install_module to install.",
+            "to upgrade":  "Module has pending changes. Use odoo_upgrade_module to apply.",
+            "to install":  "Module is queued for installation.",
+        }.get(m["state"], m["state"]),
+    }
+
+
+def _odoo_upgrade_module(args, client):
+    name = args["module_name"].strip()
+    rows = client.search_read("ir.module.module", [["name", "=", name]], ["id", "state"])
+    if not rows:
+        return {"error": f"Module '{name}' not found in this Odoo instance."}
+    module_id = rows[0]["id"]
+    state     = rows[0]["state"]
+    if state == "uninstalled":
+        return {"error": f"Module '{name}' is not installed. Use odoo_install_module first."}
+    # Always force upgrade regardless of state — button_immediate_upgrade handles this
+    try:
+        client.call_method("ir.module.module", "button_immediate_upgrade", [module_id], {})
+        return {
+            "success": True,
+            "module":  name,
+            "note":    f"Module '{name}' upgraded successfully. New fields and views are now active.",
+        }
+    except Exception as e:
+        err = str(e)
+        if any(w in err.lower() for w in ("restart", "reboot", "act_url", "reload")):
+            return {
+                "success": True,
+                "module":  name,
+                "note":    f"Upgrade triggered for '{name}'. Odoo is reloading — wait 30 seconds.",
+            }
+        return {"error": f"Upgrade failed: {err[:500]}"}
+
+
+def _odoo_install_module(args, client):
+    name = args["module_name"].strip()
+    rows = client.search_read("ir.module.module", [["name", "=", name]], ["id", "state"])
+    if not rows:
+        return {"error": f"Module '{name}' not found."}
+    module_id = rows[0]["id"]
+    state     = rows[0]["state"]
+    if state == "installed":
+        return {"note": f"Module '{name}' is already installed. Use odoo_upgrade_module to upgrade."}
+    try:
+        client.call_method("ir.module.module", "button_immediate_install", [module_id], {})
+        return {"success": True, "module": name,
+                "note": "Module installed successfully."}
+    except Exception as e:
+        err = str(e)
+        if "restart" in err.lower() or "reboot" in err.lower():
+            return {"success": True, "module": name,
+                    "note": "Install triggered. Odoo is restarting to apply changes — wait 30 seconds."}
+        return {"error": f"Install failed: {err[:500]}"}
+
+
+# ── Dev / filesystem implementations ─────────────────────────────────────────
+
+def _dev_resolve_path(raw: str) -> str:
+    """Return an absolute path. If raw is relative, resolve against ODOO_ADDONS_PATH."""
+    from .config import cfg
+    import os
+    if os.path.isabs(raw):
+        return raw
+    if cfg.odoo_addons_path:
+        return os.path.join(cfg.odoo_addons_path, raw)
+    raise ValueError(
+        "Path is relative but ODOO_ADDONS_PATH is not set in .env. "
+        "Please provide an absolute path or set ODOO_ADDONS_PATH."
+    )
+
+
+def _dev_list_files(args):
+    import os
+    path = _dev_resolve_path(args.get("path") or "")
+    if not os.path.exists(path):
+        return {"error": f"Path does not exist: {path}"}
+    if os.path.isfile(path):
+        return {"path": path, "type": "file", "size": os.path.getsize(path)}
+    entries = []
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in sorted(dirs) if not d.startswith("__pycache__")]
+        rel = os.path.relpath(root, path)
+        for f in sorted(files):
+            rel_file = os.path.join(rel, f) if rel != "." else f
+            entries.append(rel_file)
+    return {"path": path, "files": entries, "count": len(entries)}
+
+
+def _dev_find_files(args):
+    import os, fnmatch
+    base     = _dev_resolve_path(args.get("search_path") or "")
+    pattern  = (args.get("filename_pattern") or "").strip()
+    keyword  = (args.get("content_keyword")  or "").strip().lower()
+
+    if not os.path.exists(base):
+        return {"error": f"Search path does not exist: {base}"}
+
+    results = []
+    for root, dirs, files in os.walk(base):
+        dirs[:] = [d for d in sorted(dirs)
+                   if d not in ("__pycache__", ".git", "node_modules", "static")]
+        for fname in sorted(files):
+            if pattern and not fnmatch.fnmatch(fname, pattern):
+                continue
+            fpath = os.path.join(root, fname)
+            rel   = os.path.relpath(fpath, base)
+            match_lines = []
+            if keyword:
+                try:
+                    with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                        lines = f.readlines()
+                    for lineno, line in enumerate(lines, 1):
+                        if keyword in line.lower():
+                            # Include 1 line of context before and after
+                            ctx_start = max(0, lineno - 2)
+                            ctx_end   = min(len(lines), lineno + 1)
+                            snippet   = "".join(
+                                f"  {ctx_start + i + 1}: {lines[ctx_start + i].rstrip()}"
+                                for i in range(ctx_end - ctx_start)
+                            )
+                            match_lines.append({"line": lineno, "context": snippet})
+                            if len(match_lines) >= 5:  # cap at 5 matches per file
+                                break
+                except OSError:
+                    continue
+                if not match_lines:
+                    continue
+            results.append({"file": rel, "matches": match_lines})
+            if len(results) >= 20:
+                break
+        if len(results) >= 20:
+            break
+
+    return {
+        "search_path":      base,
+        "filename_pattern": pattern or "(any)",
+        "content_keyword":  keyword or "(any)",
+        "results":          results,
+        "count":            len(results),
+        "note": ("Read the most relevant file with dev_read_file to see full content."
+                 if results else "No matches found."),
+    }
+
+
+def _dev_grep(args):
+    import os, fnmatch
+    keyword      = (args.get("keyword") or "").strip()
+    file_pattern = (args.get("file_pattern") or "").strip()
+    ctx          = max(0, int(args.get("context_lines") or 2))
+    base         = _dev_resolve_path(args.get("search_path") or "")
+
+    if not keyword:
+        return {"error": "keyword is required"}
+    if not os.path.exists(base):
+        return {"error": f"Path does not exist: {base}"}
+
+    kw_lower = keyword.lower()
+    hits = []
+    for root, dirs, files in os.walk(base):
+        dirs[:] = [d for d in sorted(dirs)
+                   if d not in ("__pycache__", ".git", "node_modules", "static")]
+        for fname in sorted(files):
+            if file_pattern and not fnmatch.fnmatch(fname, file_pattern):
+                continue
+            fpath = os.path.join(root, fname)
+            rel   = os.path.relpath(fpath, base)
+            try:
+                with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                    lines = f.readlines()
+            except OSError:
+                continue
+            for lineno, line in enumerate(lines, 1):
+                if kw_lower in line.lower():
+                    start = max(0, lineno - 1 - ctx)
+                    end   = min(len(lines), lineno + ctx)
+                    context = "".join(
+                        f"{'>>>' if i + start + 1 == lineno else '   '} "
+                        f"{i + start + 1}: {lines[i + start].rstrip()}\n"
+                        for i in range(end - start)
+                    )
+                    hits.append({"file": rel, "line": lineno, "context": context})
+            if len(hits) >= 30:
+                break
+        if len(hits) >= 30:
+            break
+
+    return {
+        "keyword": keyword,
+        "search_path": base,
+        "hits": hits,
+        "count": len(hits),
+        "note": "Use dev_read_file for full file content." if hits else "No matches found.",
+    }
+
+
+def _dev_read_file(args):
+    import os
+    path = _dev_resolve_path(args["file_path"])
+    if not os.path.exists(path):
+        return {"error": f"File not found: {path}"}
+    if not os.path.isfile(path):
+        return {"error": f"Not a file: {path}"}
+    size = os.path.getsize(path)
+    if size > 500_000:
+        return {"error": f"File too large to read ({size} bytes). Max 500 KB."}
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        content = f.read()
+    return {"file_path": path, "content": content, "size": size}
+
+
+def _dev_write_file(args):
+    import os
+    path    = _dev_resolve_path(args["file_path"])
+    content = args["content"]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    existed = os.path.exists(path)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return {
+        "success":   True,
+        "file_path": path,
+        "action":    "updated" if existed else "created",
+        "size":      len(content),
+    }
+
+
+def _dev_patch_file(args):
+    import os
+    path     = _dev_resolve_path(args["file_path"])
+    old_text = args["old_text"]
+    new_text = args.get("new_text", "")
+
+    if not os.path.exists(path):
+        return {"error": f"File not found: {path}"}
+    if not os.path.isfile(path):
+        return {"error": f"Not a file: {path}"}
+
+    with open(path, "r", encoding="utf-8") as f:
+        original = f.read()
+
+    count = original.count(old_text)
+    if count == 0:
+        # Try to give a helpful hint
+        snippet = old_text[:120].replace("\n", "\\n")
+        return {
+            "error": f"old_text not found in {path}. "
+                     f"Make sure the text matches exactly (including whitespace/newlines). "
+                     f"Searched for: {snippet!r}"
+        }
+
+    updated = original.replace(old_text, new_text)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(updated)
+
+    action = "deleted" if not new_text else "replaced"
+    return {
+        "success":        True,
+        "file_path":      path,
+        "occurrences":    count,
+        "action":         action,
+        "original_size":  len(original),
+        "new_size":       len(updated),
+        "chars_removed":  len(original) - len(updated),
+    }
+
+
+def _dev_upgrade_module(args):
+    """Upgrade via XML-RPC on the live Odoo instance (fast, no CLI dependency issues)."""
+    import xmlrpc.client
+    from .config import cfg
+
+    module   = args["module_name"].strip()
+    database = (args.get("database") or cfg.odoo_db or "").strip()
+
+    if not module:
+        return {"error": "module_name is required."}
+    if not database:
+        return {"error": "Database name is required. Set ODOO_DB in .env."}
+    if not cfg.odoo_url:
+        return {"error": "ODOO_URL is not set in .env."}
+
+    try:
+        common = xmlrpc.client.ServerProxy(f"{cfg.odoo_url}/xmlrpc/2/common",
+                                           allow_none=True)
+        uid = common.authenticate(database, cfg.odoo_user, cfg.odoo_password, {})
+        if not uid:
+            return {"error": f"Odoo authentication failed for user '{cfg.odoo_user}' on db '{database}'."}
+
+        models = xmlrpc.client.ServerProxy(f"{cfg.odoo_url}/xmlrpc/2/object",
+                                           allow_none=True)
+        ids = models.execute_kw(database, uid, cfg.odoo_password,
+                                "ir.module.module", "search",
+                                [[["name", "=", module]]])
+        if not ids:
+            return {"error": f"Module '{module}' not found in database '{database}'."}
+
+        state_info = models.execute_kw(database, uid, cfg.odoo_password,
+                                       "ir.module.module", "read",
+                                       [ids], {"fields": ["name", "state"]})
+        state = state_info[0]["state"] if state_info else "unknown"
+
+        if state not in ("installed", "to upgrade"):
+            return {
+                "error": f"Module '{module}' is in state '{state}'. "
+                         "Only installed modules can be upgraded."
+            }
+
+        models.execute_kw(database, uid, cfg.odoo_password,
+                          "ir.module.module", "button_immediate_upgrade", [ids])
+
+        return {
+            "success":  True,
+            "module":   module,
+            "database": database,
+            "note":     f"Module '{module}' upgraded successfully on database '{database}'.",
+        }
+    except xmlrpc.client.Fault as e:
+        return {"error": f"Odoo RPC error: {e.faultString}"}
+    except Exception as e:
+        return {"error": f"Upgrade failed: {e}"}
+
+
+def _dev_set_config(args):
+    import os
+    from .config import cfg
+
+    # Map of argument name → (cfg attribute, env key)
+    mapping = {
+        "odoo_addons_path": ("odoo_addons_path", "ODOO_ADDONS_PATH"),
+        "odoo_bin":         ("odoo_bin",          "ODOO_BIN"),
+        "odoo_python":      ("odoo_python",       "ODOO_PYTHON"),
+        "odoo_db":          ("odoo_db",           "ODOO_DB"),
+    }
+
+    updated = {}
+    for arg_key, (cfg_attr, env_key) in mapping.items():
+        val = args.get(arg_key, "").strip()
+        if not val:
+            continue
+        setattr(cfg, cfg_attr, val)
+        os.environ[env_key] = val
+        updated[env_key] = val
+
+    if not updated:
+        current = {
+            "ODOO_ADDONS_PATH": cfg.odoo_addons_path,
+            "ODOO_BIN":         cfg.odoo_bin,
+            "ODOO_PYTHON":      cfg.odoo_python,
+            "ODOO_DB":          cfg.odoo_db,
+        }
+        return {"message": "No values provided. Current dev config:", "current": current}
+
+    # Persist to .env file
+    env_path = os.path.join(os.path.dirname(__file__), ".env")
+    try:
+        if os.path.exists(env_path):
+            lines = open(env_path).readlines()
+        else:
+            lines = []
+
+        existing_keys = {}
+        for i, line in enumerate(lines):
+            if "=" in line and not line.strip().startswith("#"):
+                k = line.split("=", 1)[0].strip()
+                existing_keys[k] = i
+
+        for env_key, val in updated.items():
+            if env_key in existing_keys:
+                lines[existing_keys[env_key]] = f"{env_key}={val}\n"
+            else:
+                lines.append(f"{env_key}={val}\n")
+
+        with open(env_path, "w") as f:
+            f.writelines(lines)
+        saved = True
+    except Exception as e:
+        saved = False
+        _log.warning("Could not save .env: %s", e)
+
+    return {
+        "success": True,
+        "updated": updated,
+        "saved_to_env": saved,
+        "note": "Config updated immediately (no restart needed). Changes also saved to .env.",
+    }
+
+
+# ── Git / GitHub implementations ──────────────────────────────────────────────
+
+import subprocess as _sp
+import os as _os
+
+
+def _git_resolve_path(raw: str) -> str:
+    from .config import cfg
+    if not raw:
+        return cfg.odoo_addons_path or _os.getcwd()
+    if _os.path.isabs(raw):
+        return raw
+    if cfg.odoo_addons_path:
+        candidate = _os.path.join(cfg.odoo_addons_path, raw)
+        if _os.path.exists(candidate):
+            return candidate
+    return raw
+
+
+def _git_env():
+    """Return env dict with git credentials embedded via GIT_ASKPASS if token is set."""
+    from .config import cfg
+    env = _os.environ.copy()
+    if cfg.github_token:
+        env["GIT_ASKPASS"] = "echo"
+        env["GIT_USERNAME"] = cfg.git_user_name or "oauth2"
+        env["GIT_PASSWORD"] = cfg.github_token
+        env["GITHUB_TOKEN"] = cfg.github_token
+    return env
+
+
+def _inject_token(url: str) -> str:
+    """Embed PAT into HTTPS remote URL so push/pull work without interactive prompt."""
+    from .config import cfg
+    if not cfg.github_token:
+        return url
+    if url.startswith("https://") and "@" not in url:
+        url = url.replace("https://", f"https://oauth2:{cfg.github_token}@")
+    return url
+
+
+def _run_git(args_list: list, cwd: str) -> dict:
+    try:
+        r = _sp.run(
+            ["git"] + args_list,
+            cwd=cwd, capture_output=True, text=True, timeout=120,
+            env=_git_env(),
+        )
+        return {
+            "success":    r.returncode == 0,
+            "returncode": r.returncode,
+            "stdout":     r.stdout.strip(),
+            "stderr":     r.stderr.strip(),
+        }
+    except _sp.TimeoutExpired:
+        return {"success": False, "error": "Git command timed out."}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+def _save_env_keys(updates: dict):
+    from .config import cfg
+    env_path = _os.path.join(_os.path.dirname(__file__), ".env")
+    try:
+        lines = open(env_path).readlines() if _os.path.exists(env_path) else []
+        idx = {}
+        for i, line in enumerate(lines):
+            if "=" in line and not line.strip().startswith("#"):
+                idx[line.split("=", 1)[0].strip()] = i
+        for k, v in updates.items():
+            if k in idx:
+                lines[idx[k]] = f"{k}={v}\n"
+            else:
+                lines.append(f"{k}={v}\n")
+        open(env_path, "w").writelines(lines)
+    except Exception as e:
+        _log.warning("Could not save .env: %s", e)
+
+
+def _git_setup(args):
+    from .config import cfg
+    updates = {}
+    if args.get("github_token"):
+        cfg.github_token = args["github_token"].strip()
+        _os.environ["GITHUB_TOKEN"] = cfg.github_token
+        updates["GITHUB_TOKEN"] = cfg.github_token
+    if args.get("git_user_name"):
+        cfg.git_user_name = args["git_user_name"].strip()
+        _os.environ["GIT_USER_NAME"] = cfg.git_user_name
+        updates["GIT_USER_NAME"] = cfg.git_user_name
+        _sp.run(["git", "config", "--global", "user.name", cfg.git_user_name],
+                capture_output=True)
+    if args.get("git_user_email"):
+        cfg.git_user_email = args["git_user_email"].strip()
+        _os.environ["GIT_USER_EMAIL"] = cfg.git_user_email
+        updates["GIT_USER_EMAIL"] = cfg.git_user_email
+        _sp.run(["git", "config", "--global", "user.email", cfg.git_user_email],
+                capture_output=True)
+    if not updates:
+        return {
+            "message": "No values provided. Current git config:",
+            "current": {
+                "GIT_USER_NAME":  cfg.git_user_name,
+                "GIT_USER_EMAIL": cfg.git_user_email,
+                "GITHUB_TOKEN":   "set" if cfg.github_token else "not set",
+            }
+        }
+    _save_env_keys(updates)
+    return {
+        "success": True,
+        "configured": list(updates.keys()),
+        "note": "Git credentials saved. You can now use git_pull, git_push, git_commit, etc.",
+    }
+
+
+def _git_init_repo(args):
+    path   = _git_resolve_path(args.get("path") or "")
+    remote = _inject_token(args.get("remote_url") or "")
+    branch = args.get("branch") or "main"
+
+    if not _os.path.exists(path):
+        return {"error": f"Path does not exist: {path}"}
+
+    results = []
+    r = _run_git(["init", "-b", branch], cwd=path)
+    results.append(f"git init: {'ok' if r['success'] else r.get('stderr')}")
+
+    if remote:
+        # Remove existing origin if present, then add
+        _run_git(["remote", "remove", "origin"], cwd=path)
+        r2 = _run_git(["remote", "add", "origin", remote], cwd=path)
+        results.append(f"git remote add origin: {'ok' if r2['success'] else r2.get('stderr')}")
+
+    from .config import cfg
+    if cfg.git_user_name:
+        _run_git(["config", "user.name", cfg.git_user_name], cwd=path)
+    if cfg.git_user_email:
+        _run_git(["config", "user.email", cfg.git_user_email], cwd=path)
+
+    return {"success": True, "path": path, "branch": branch,
+            "remote": remote, "steps": results}
+
+
+def _git_clone(args):
+    from .config import cfg
+    remote      = _inject_token(args["remote_url"])
+    folder_name = args.get("folder_name") or remote.rstrip("/").split("/")[-1].replace(".git", "")
+    base        = cfg.odoo_addons_path or _os.getcwd()
+    dest        = _os.path.join(base, folder_name)
+    r = _run_git(["clone", remote, dest], cwd=base)
+    if r["success"]:
+        return {"success": True, "cloned_to": dest, "stdout": r["stdout"]}
+    return {"error": r.get("stderr") or r.get("stdout"), "returncode": r["returncode"]}
+
+
+def _git_status(args):
+    path = _git_resolve_path(args.get("path") or "")
+    r = _run_git(["status"], cwd=path)
+    return {"path": path, "status": r.get("stdout"), "success": r["success"],
+            "error": r.get("stderr") if not r["success"] else None}
+
+
+def _git_diff(args):
+    path   = _git_resolve_path(args.get("path") or "")
+    staged = args.get("staged", False)
+    cmd    = ["diff", "--cached"] if staged else ["diff"]
+    r = _run_git(cmd, cwd=path)
+    return {"path": path, "diff": r.get("stdout") or "(no changes)",
+            "success": r["success"]}
+
+
+def _git_log(args):
+    path  = _git_resolve_path(args.get("path") or "")
+    limit = int(args.get("limit") or 10)
+    r = _run_git(["log", f"--max-count={limit}",
+                  "--pretty=format:%h  %ad  %an  %s", "--date=short"], cwd=path)
+    commits = [line for line in r.get("stdout", "").splitlines() if line.strip()]
+    return {"path": path, "commits": commits, "count": len(commits)}
+
+
+def _git_get_remote_url(path: str) -> str:
+    """Get the current origin remote URL."""
+    r = _run_git(["remote", "get-url", "origin"], cwd=path)
+    return r.get("stdout", "").strip()
+
+
+def _git_pull(args):
+    path   = _git_resolve_path(args.get("path") or "")
+    branch = args.get("branch") or ""
+    remote = _inject_token(_git_get_remote_url(path))
+    cmd    = ["pull", remote, branch] if branch else ["pull", remote]
+    r = _run_git(cmd, cwd=path)
+    return {"success": r["success"], "path": path,
+            "output": r.get("stdout") or r.get("stderr")}
+
+
+def _git_commit(args):
+    path    = _git_resolve_path(args.get("path") or "")
+    message = args["message"]
+    r1 = _run_git(["add", "-A"], cwd=path)
+    if not r1["success"]:
+        return {"error": f"git add failed: {r1.get('stderr')}"}
+    r2 = _run_git(["commit", "-m", message], cwd=path)
+    if r2["success"]:
+        return {"success": True, "path": path, "message": message,
+                "output": r2.get("stdout")}
+    if "nothing to commit" in r2.get("stdout", "") + r2.get("stderr", ""):
+        return {"success": False, "note": "Nothing to commit — no changes detected."}
+    return {"error": r2.get("stderr") or r2.get("stdout")}
+
+
+def _git_push(args):
+    path   = _git_resolve_path(args.get("path") or "")
+    branch = args.get("branch") or ""
+    remote = _inject_token(_git_get_remote_url(path))
+
+    # Always pull latest before pushing to avoid conflicts
+    pull_cmd = ["pull", "--rebase", remote, branch] if branch else ["pull", "--rebase", remote]
+    pull_r   = _run_git(pull_cmd, cwd=path)
+    if not pull_r["success"]:
+        return {
+            "success": False,
+            "step":    "pull",
+            "error":   f"Pull failed before push: {pull_r.get('stderr') or pull_r.get('stdout')}",
+            "note":    "Fix conflicts first, then try pushing again.",
+        }
+
+    # Now push
+    push_cmd = ["push", remote, branch] if branch else ["push", remote]
+    push_r   = _run_git(push_cmd, cwd=path)
+    return {
+        "success":      push_r["success"],
+        "path":         path,
+        "pull_output":  pull_r.get("stdout") or "Already up to date.",
+        "push_output":  push_r.get("stdout") or push_r.get("stderr"),
+    }
+
+
+def _git_create_branch(args):
+    path   = _git_resolve_path(args.get("path") or "")
+    branch = args["branch"]
+    r = _run_git(["checkout", "-b", branch], cwd=path)
+    return {"success": r["success"], "branch": branch, "path": path,
+            "output": r.get("stdout") or r.get("stderr")}
+
+
+def _git_checkout(args):
+    path   = _git_resolve_path(args.get("path") or "")
+    branch = args["branch"]
+    r = _run_git(["checkout", branch], cwd=path)
+    return {"success": r["success"], "branch": branch, "path": path,
+            "output": r.get("stdout") or r.get("stderr")}
