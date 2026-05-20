@@ -504,82 +504,82 @@ def chat_ui():
   <title>CF AI – Odoo Assistant</title>
   <style>
     *{{box-sizing:border-box;margin:0;padding:0}}
-    body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;background:#000;color:#e8e8e8;height:100vh;display:flex;overflow:hidden}}
-    #sidebar{{width:240px;min-width:240px;background:#0a0a0a;border-right:1px solid #1c1c1c;display:flex;flex-direction:column;height:100vh;transition:transform .2s}}
+    body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;background:#fff;color:#111;height:100vh;display:flex;overflow:hidden}}
+    #sidebar{{width:240px;min-width:240px;background:#f8f9fa;border-right:1px solid #e5e7eb;display:flex;flex-direction:column;height:100vh;transition:transform .2s}}
     #sidebar.collapsed{{transform:translateX(-240px);position:absolute;z-index:200}}
-    .sb-brand{{padding:1rem 1rem .75rem;display:flex;align-items:center;gap:.6rem;border-bottom:1px solid #1c1c1c}}
+    .sb-brand{{padding:1rem 1rem .75rem;display:flex;align-items:center;gap:.6rem;border-bottom:1px solid #e5e7eb}}
     .sb-logo{{width:28px;height:28px;background:linear-gradient(135deg,#6366f1,#8b5cf6);border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:.9rem;flex-shrink:0}}
-    .sb-brand-name{{font-size:.9rem;font-weight:700;color:#fff}}
-    .sb-brand-sub{{font-size:.68rem;color:#555;margin-top:1px}}
-    .sb-new{{margin:10px 10px 0;background:#1a1a1a;border:1px solid #2a2a2a;border-radius:8px;color:#ccc;font-size:.82rem;padding:.55rem .8rem;cursor:pointer;display:flex;align-items:center;gap:.5rem;transition:background .15s;width:calc(100% - 20px)}}
-    .sb-new:hover{{background:#222;border-color:#404040;color:#fff}}
-    .sb-new kbd{{margin-left:auto;background:#111;border:1px solid #333;border-radius:4px;padding:1px 5px;font-size:.7rem;color:#555;font-family:inherit}}
-    .sb-section{{padding:.6rem 1rem .3rem;font-size:.65rem;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:#444}}
+    .sb-brand-name{{font-size:.9rem;font-weight:700;color:#111}}
+    .sb-brand-sub{{font-size:.68rem;color:#9ca3af;margin-top:1px}}
+    .sb-new{{margin:10px 10px 0;background:#fff;border:1px solid #e5e7eb;border-radius:8px;color:#374151;font-size:.82rem;padding:.55rem .8rem;cursor:pointer;display:flex;align-items:center;gap:.5rem;transition:background .15s;width:calc(100% - 20px)}}
+    .sb-new:hover{{background:#f3f4f6;border-color:#d1d5db;color:#111}}
+    .sb-new kbd{{margin-left:auto;background:#f3f4f6;border:1px solid #e5e7eb;border-radius:4px;padding:1px 5px;font-size:.7rem;color:#9ca3af;font-family:inherit}}
+    .sb-section{{padding:.6rem 1rem .3rem;font-size:.65rem;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:#9ca3af}}
     #sb-history{{flex:1;overflow-y:auto;padding:0 8px}}
     #sb-history::-webkit-scrollbar{{width:4px}}
-    #sb-history::-webkit-scrollbar-thumb{{background:#2a2a2a;border-radius:2px}}
-    .sb-item{{display:flex;align-items:center;gap:.4rem;padding:.5rem .6rem;border-radius:6px;cursor:pointer;font-size:.8rem;color:#888;transition:all .12s;margin-bottom:2px}}
-    .sb-item:hover{{background:#141414;color:#ccc}}
-    .sb-item.active{{background:#1a1a1a;color:#e8e8e8;border:1px solid #2a2a2a}}
+    #sb-history::-webkit-scrollbar-thumb{{background:#e5e7eb;border-radius:2px}}
+    .sb-item{{display:flex;align-items:center;gap:.4rem;padding:.5rem .6rem;border-radius:6px;cursor:pointer;font-size:.8rem;color:#6b7280;transition:all .12s;margin-bottom:2px}}
+    .sb-item:hover{{background:#f3f4f6;color:#111}}
+    .sb-item.active{{background:#ede9fe;color:#4f46e5;border:1px solid #c4b5fd}}
     .sb-item-name{{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
-    .sb-bottom{{border-top:1px solid #1c1c1c;padding:.7rem}}
-    .sb-link{{display:flex;align-items:center;gap:.5rem;padding:.4rem .5rem;border-radius:6px;font-size:.78rem;color:#555;cursor:pointer;text-decoration:none;background:none;border:none;width:100%;transition:all .12s}}
-    .sb-link:hover{{color:#aaa;background:#141414}}
+    .sb-bottom{{border-top:1px solid #e5e7eb;padding:.7rem}}
+    .sb-link{{display:flex;align-items:center;gap:.5rem;padding:.4rem .5rem;border-radius:6px;font-size:.78rem;color:#6b7280;cursor:pointer;text-decoration:none;background:none;border:none;width:100%;transition:all .12s}}
+    .sb-link:hover{{color:#111;background:#f3f4f6}}
     .sb-avatar{{display:flex;align-items:center;gap:.5rem;padding:.4rem .5rem;margin-top:4px}}
-    .sb-av-circle{{width:26px;height:26px;background:#2a2a2a;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:.72rem;font-weight:700;color:#aaa;flex-shrink:0}}
-    .sb-av-name{{font-size:.78rem;color:#666;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
-    #main{{flex:1;display:flex;flex-direction:column;height:100vh;overflow:hidden}}
-    #topbar{{height:44px;border-bottom:1px solid #1c1c1c;display:flex;align-items:center;padding:0 1rem;gap:.6rem;flex-shrink:0}}
-    .tb-ham{{background:none;border:none;color:#555;cursor:pointer;padding:.25rem;border-radius:4px;font-size:1rem;line-height:1}}
-    .tb-ham:hover{{color:#aaa;background:#1a1a1a}}
-    #tb-title{{font-size:.85rem;font-weight:600;color:#aaa;flex:1;margin-left:.2rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
-    .tb-badge{{background:#1a1a1a;border:1px solid #2a2a2a;color:#555;font-size:.65rem;padding:2px 7px;border-radius:8px}}
-    .tb-link{{color:#444;font-size:.75rem;text-decoration:none;padding:.2rem .4rem;border-radius:4px}}
-    .tb-link:hover{{color:#aaa;background:#111}}
-    .tb-new{{background:#1a1a1a;border:1px solid #2a2a2a;color:#888;border-radius:6px;padding:.3rem .7rem;font-size:.75rem;cursor:pointer}}
-    .tb-new:hover{{background:#222;color:#ccc}}
-    #messages{{flex:1;overflow-y:auto;padding:1.5rem 1rem;display:flex;flex-direction:column;gap:.9rem}}
+    .sb-av-circle{{width:26px;height:26px;background:#ede9fe;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:.72rem;font-weight:700;color:#4f46e5;flex-shrink:0}}
+    .sb-av-name{{font-size:.78rem;color:#6b7280;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+    #main{{flex:1;display:flex;flex-direction:column;height:100vh;overflow:hidden;background:#fff}}
+    #topbar{{height:44px;border-bottom:1px solid #e5e7eb;display:flex;align-items:center;padding:0 1rem;gap:.6rem;flex-shrink:0;background:#fff}}
+    .tb-ham{{background:none;border:none;color:#9ca3af;cursor:pointer;padding:.25rem;border-radius:4px;font-size:1rem;line-height:1}}
+    .tb-ham:hover{{color:#111;background:#f3f4f6}}
+    #tb-title{{font-size:.85rem;font-weight:600;color:#374151;flex:1;margin-left:.2rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+    .tb-badge{{background:#f3f4f6;border:1px solid #e5e7eb;color:#6b7280;font-size:.65rem;padding:2px 7px;border-radius:8px}}
+    .tb-link{{color:#9ca3af;font-size:.75rem;text-decoration:none;padding:.2rem .4rem;border-radius:4px}}
+    .tb-link:hover{{color:#111;background:#f3f4f6}}
+    .tb-new{{background:#f3f4f6;border:1px solid #e5e7eb;color:#374151;border-radius:6px;padding:.3rem .7rem;font-size:.75rem;cursor:pointer}}
+    .tb-new:hover{{background:#e5e7eb;color:#111}}
+    #messages{{flex:1;overflow-y:auto;padding:1.5rem 1rem;display:flex;flex-direction:column;gap:.9rem;background:#fff}}
     #messages::-webkit-scrollbar{{width:4px}}
-    #messages::-webkit-scrollbar-thumb{{background:#1c1c1c;border-radius:2px}}
+    #messages::-webkit-scrollbar-thumb{{background:#e5e7eb;border-radius:2px}}
     #welcome{{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:2rem 1rem;text-align:center}}
     .wlc-icon{{width:52px;height:52px;background:linear-gradient(135deg,#6366f1,#8b5cf6);border-radius:16px;display:flex;align-items:center;justify-content:center;font-size:1.6rem;margin:0 auto 1rem}}
-    #welcome h2{{font-size:1.4rem;font-weight:700;color:#e8e8e8;margin-bottom:.4rem}}
-    #welcome p{{font-size:.85rem;color:#555;max-width:360px;line-height:1.5}}
+    #welcome h2{{font-size:1.4rem;font-weight:700;color:#111;margin-bottom:.4rem}}
+    #welcome p{{font-size:.85rem;color:#6b7280;max-width:360px;line-height:1.5}}
     .wlc-chips{{display:flex;flex-wrap:wrap;gap:.5rem;justify-content:center;margin-top:1.2rem;max-width:520px}}
-    .wlc-chip{{background:#0f0f0f;border:1px solid #222;border-radius:20px;padding:.4rem .9rem;font-size:.78rem;color:#888;cursor:pointer;transition:all .15s}}
-    .wlc-chip:hover{{background:#1a1a1a;border-color:#333;color:#ccc}}
+    .wlc-chip{{background:#fff;border:1px solid #e5e7eb;border-radius:20px;padding:.4rem .9rem;font-size:.78rem;color:#374151;cursor:pointer;transition:all .15s}}
+    .wlc-chip:hover{{background:#f3f4f6;border-color:#d1d5db;color:#111}}
     .msg-row{{display:flex;gap:.65rem;max-width:720px;width:100%}}
     .msg-row.user{{align-self:flex-end;flex-direction:row-reverse}}
     .msg-row.assistant,.msg-row.error{{align-self:flex-start}}
     .msg-av{{width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:.75rem;flex-shrink:0;margin-top:2px}}
-    .msg-av.user-av{{background:#3a3a3a;color:#aaa;font-weight:700;font-size:.7rem}}
+    .msg-av.user-av{{background:#e5e7eb;color:#374151;font-weight:700;font-size:.7rem}}
     .msg-av.ai-av{{background:linear-gradient(135deg,#6366f1,#8b5cf6);font-size:.85rem}}
     .msg-body{{display:flex;flex-direction:column;gap:.25rem;max-width:calc(100% - 36px)}}
     .msg-bubble{{padding:.65rem .9rem;border-radius:12px;line-height:1.6;white-space:pre-wrap;word-break:break-word;font-size:.88rem}}
-    .msg-row.user .msg-bubble{{background:#1a1a2e;border:1px solid #2a2a50;color:#d0d0f0;border-radius:12px 12px 2px 12px}}
-    .msg-row.assistant .msg-bubble{{background:#111;border:1px solid #1c1c1c;color:#d8d8d8;border-radius:2px 12px 12px 12px}}
-    .msg-row.error .msg-bubble{{background:#1a0a0a;border:1px solid #3d1a1a;color:#f87171;border-radius:12px}}
-    .tool-info{{font-size:.72rem;color:#444;margin-top:.2rem;padding:0 .2rem}}
-    .open-btn{{display:inline-block;margin-top:.4rem;margin-right:.3rem;background:#1a1a2e;color:#818cf8;border:1px solid #2a2a50;border-radius:6px;padding:.28rem .75rem;font-size:.78rem;cursor:pointer;text-decoration:none}}
-    .open-btn:hover{{background:#2a2a50;color:#a5b4fc}}
-    .dl-btn{{display:inline-block;margin-top:.4rem;margin-right:.3rem;background:#0f1f0f;color:#4ade80;border:1px solid #1a3a1a;border-radius:6px;padding:.28rem .75rem;font-size:.78rem;cursor:pointer;text-decoration:none}}
-    .dl-btn:hover{{background:#1a3a1a;color:#86efac}}
+    .msg-row.user .msg-bubble{{background:#6366f1;color:#fff;border-radius:12px 12px 2px 12px}}
+    .msg-row.assistant .msg-bubble{{background:#f3f4f6;border:1px solid #e5e7eb;color:#111;border-radius:2px 12px 12px 12px}}
+    .msg-row.error .msg-bubble{{background:#fef2f2;border:1px solid #fecaca;color:#dc2626;border-radius:12px}}
+    .tool-info{{font-size:.72rem;color:#9ca3af;margin-top:.2rem;padding:0 .2rem}}
+    .open-btn{{display:inline-block;margin-top:.4rem;margin-right:.3rem;background:#ede9fe;color:#4f46e5;border:1px solid #c4b5fd;border-radius:6px;padding:.28rem .75rem;font-size:.78rem;cursor:pointer;text-decoration:none}}
+    .open-btn:hover{{background:#ddd6fe;color:#3730a3}}
+    .dl-btn{{display:inline-block;margin-top:.4rem;margin-right:.3rem;background:#f0fdf4;color:#16a34a;border:1px solid #bbf7d0;border-radius:6px;padding:.28rem .75rem;font-size:.78rem;cursor:pointer;text-decoration:none}}
+    .dl-btn:hover{{background:#dcfce7;color:#15803d}}
     .user-img{{max-width:220px;max-height:160px;border-radius:8px;display:block;margin-top:.4rem}}
-    .typing-bubble{{background:#111;border:1px solid #1c1c1c;border-radius:2px 12px 12px 12px;padding:.6rem .9rem;display:flex;gap:4px;align-items:center}}
-    .dot{{width:6px;height:6px;background:#444;border-radius:50%;animation:blink 1.2s infinite}}
+    .typing-bubble{{background:#f3f4f6;border:1px solid #e5e7eb;border-radius:2px 12px 12px 12px;padding:.6rem .9rem;display:flex;gap:4px;align-items:center}}
+    .dot{{width:6px;height:6px;background:#9ca3af;border-radius:50%;animation:blink 1.2s infinite}}
     .dot:nth-child(2){{animation-delay:.25s}}.dot:nth-child(3){{animation-delay:.5s}}
     @keyframes blink{{0%,80%,100%{{opacity:.25}}40%{{opacity:1}}}}
-    .attach-bar{{background:#000;padding:.3rem 1rem;display:flex;align-items:center;gap:.5rem;font-size:.78rem;color:#555}}
+    .attach-bar{{background:#fff;padding:.3rem 1rem;display:flex;align-items:center;gap:.5rem;font-size:.78rem;color:#6b7280;border-top:1px solid #e5e7eb}}
     .attach-bar input[type=file]{{display:none}}
-    .attach-label{{cursor:pointer;background:#0f0f0f;border:1px solid #1c1c1c;border-radius:6px;padding:.22rem .65rem;color:#666;font-size:.75rem;transition:all .12s}}
-    .attach-label:hover{{background:#151515;color:#aaa;border-color:#2a2a2a}}
-    .file-badge{{background:#0d1a2e;color:#60a5fa;border-radius:4px;padding:1px 7px;font-size:.72rem}}
+    .attach-label{{cursor:pointer;background:#f3f4f6;border:1px solid #e5e7eb;border-radius:6px;padding:.22rem .65rem;color:#374151;font-size:.75rem;transition:all .12s}}
+    .attach-label:hover{{background:#e5e7eb;color:#111}}
+    .file-badge{{background:#dbeafe;color:#1d4ed8;border-radius:4px;padding:1px 7px;font-size:.72rem}}
     .img-preview{{height:36px;border-radius:4px;vertical-align:middle;margin-right:4px}}
-    #input-area{{padding:.75rem 1rem 1rem;background:#000;flex-shrink:0}}
-    .input-wrap{{position:relative;background:#0d0d0d;border:1px solid #1c1c1c;border-radius:12px;display:flex;align-items:flex-end;transition:border-color .15s;padding:.4rem .4rem .4rem .75rem}}
-    .input-wrap:focus-within{{border-color:#2a2a2a}}
-    #input{{flex:1;background:transparent;border:none;outline:none;color:#e0e0e0;font-size:.9rem;resize:none;line-height:1.5;max-height:140px;padding:.35rem 0;font-family:inherit}}
-    #input::placeholder{{color:#333}}
+    #input-area{{padding:.75rem 1rem 1rem;background:#fff;flex-shrink:0}}
+    .input-wrap{{position:relative;background:#f9fafb;border:1px solid #e5e7eb;border-radius:12px;display:flex;align-items:flex-end;transition:border-color .15s;padding:.4rem .4rem .4rem .75rem}}
+    .input-wrap:focus-within{{border-color:#6366f1}}
+    #input{{flex:1;background:transparent;border:none;outline:none;color:#111;font-size:.9rem;resize:none;line-height:1.5;max-height:140px;padding:.35rem 0;font-family:inherit}}
+    #input::placeholder{{color:#9ca3af}}
     #send{{background:#6366f1;color:#fff;border:none;border-radius:8px;width:36px;height:36px;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:background .15s;align-self:flex-end}}
     #send:hover{{background:#4f46e5}}
     #send:disabled{{background:#1a1a1a;color:#333;cursor:not-allowed}}
