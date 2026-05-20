@@ -6,6 +6,7 @@ tool calls via OdooClient, and loops until a final text answer is produced.
 """
 import json
 import logging
+import time
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -21,6 +22,10 @@ _MAX_HISTORY = 20
 # Max characters for a single tool result stored in history.
 # ~4 chars ≈ 1 token; 8000 chars ≈ 2000 tokens — keeps one result well inside limits.
 _MAX_TOOL_RESULT_CHARS = 8_000
+
+# Wall-clock time limit for the entire agentic loop (seconds).
+# Prevents runaway loops from keeping a browser request open indefinitely.
+_MAX_WALL_SECONDS = 480  # 8 minutes
 
 # Global session — created once, shared across ALL agent instances and requests.
 # This keeps the SSL connection to DeepSeek alive so we never pay the handshake
@@ -97,9 +102,23 @@ class DeepSeekAgent:
 
         tool_log   = []
         iterations = 0
+        deadline   = time.time() + _MAX_WALL_SECONDS
 
         while iterations < self.max_iterations:
             iterations += 1
+            if time.time() > deadline:
+                return {
+                    "content": (
+                        f"⏱ Request timed out after {_MAX_WALL_SECONDS // 60} minutes "
+                        f"({iterations - 1} iterations completed). "
+                        "The task is too complex for a single request. "
+                        "Try breaking it into smaller steps."
+                    ),
+                    "reasoning": None,
+                    "tool_calls_made": tool_log,
+                    "iterations": iterations,
+                    "error": "timeout",
+                }
             raw    = self._call_api(full_messages)
             choice = raw["choices"][0]
             msg    = choice["message"]

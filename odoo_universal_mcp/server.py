@@ -1504,6 +1504,11 @@ def chat_session():
         result = agent.chat(history)
     except Exception as e:
         _log.exception("Chat session error")
+        # Remove the user message we just appended so history stays clean
+        # (no dangling user turn without an assistant reply)
+        if history and history[-1].get("role") == "user":
+            history.pop()
+        _save_history(_chat_store)
         return jsonify({"error": str(e)}), 500
 
     history.append({"role": "assistant", "content": result["content"]})
