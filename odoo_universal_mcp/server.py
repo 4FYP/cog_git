@@ -63,7 +63,28 @@ app.secret_key = cfg.secret_key
 # ── shared singletons ─────────────────────────────────────────────────────────
 _odoo: OdooClient | None = None
 
-# In-memory session store: {session_id: [messages]}
+# ── Persistent chat history ───────────────────────────────────────────────────
+# Structure: {username: {session_id: {title, messages, updated_at}}}
+_HISTORY_FILE = Path(__file__).parent.parent / ".chat_history.json"
+
+def _load_history() -> dict:
+    try:
+        if _HISTORY_FILE.exists():
+            return json.loads(_HISTORY_FILE.read_text())
+    except Exception:
+        pass
+    return {}
+
+def _save_history(store: dict) -> None:
+    try:
+        _HISTORY_FILE.write_text(json.dumps(store, ensure_ascii=False))
+    except Exception as e:
+        _log.warning("Failed to save chat history: %s", e)
+
+# Load on startup
+_chat_store: dict = _load_history()   # {username: {session_id: {title, messages, updated_at}}}
+
+# In-memory session store: {session_id: [messages]}  (kept for /chat legacy endpoint)
 _sessions: dict[str, list] = {}
 
 
@@ -522,6 +543,9 @@ def chat_ui():
     .sb-item:hover{{background:#f3f4f6;color:#111}}
     .sb-item.active{{background:#ede9fe;color:#4f46e5;border:1px solid #c4b5fd}}
     .sb-item-name{{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+    .sb-del-btn{{display:none;background:none;border:none;cursor:pointer;color:#9ca3af;font-size:.7rem;padding:0 2px;line-height:1}}
+    .sb-del-btn:hover{{color:#ef4444}}
+    .sb-item:hover .sb-del-btn{{display:block}}
     .sb-bottom{{border-top:1px solid #e5e7eb;padding:.7rem}}
     .sb-link{{display:flex;align-items:center;gap:.5rem;padding:.4rem .5rem;border-radius:6px;font-size:.78rem;color:#6b7280;cursor:pointer;text-decoration:none;background:none;border:none;width:100%;transition:all .12s}}
     .sb-link:hover{{color:#111;background:#f3f4f6}}
@@ -863,14 +887,61 @@ def chat_ui():
       const item = document.createElement('div');
       item.className = 'sb-item' + (s.id === sessionId ? ' active' : '');
       item.dataset.id = s.id;
-      item.innerHTML = '💬 <span class="sb-item-name">' + escHtml(s.title || s.id) + '</span>';
-      item.onclick = () => setActiveItem(s.id);
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'sb-item-name';
+      nameSpan.textContent = s.title || s.id;
+      const delBtn = document.createElement('button');
+      delBtn.className = 'sb-del-btn';
+      delBtn.title = 'Delete';
+      delBtn.textContent = '✕';
+      delBtn.onclick = (evt) => deleteSession(evt, s.id);
+      item.appendChild(document.createTextNode('💬 '));
+      item.appendChild(nameSpan);
+      item.appendChild(delBtn);
+      item.onclick = () => loadSession(s.id);
       el.appendChild(item);
     }});
   }}
 
   function setActiveItem(id) {{
     document.querySelectorAll('.sb-item').forEach(el => el.classList.toggle('active', el.dataset.id === String(id)));
+  }}
+
+  async function loadSession(id) {{
+    if (id === sessionId) return;
+    const res  = await fetch('/chat/sessions/' + id);
+    if (!res.ok) return;
+    const data = await res.json();
+    sessionId = id;
+    msgCount  = 0;
+    document.getElementById('tb-title').textContent = data.title || id;
+    const msgs = document.getElementById('messages');
+    msgs.innerHTML = '';
+    (data.messages || []).forEach(m => {{
+      if (m.role === 'user')      {{ msgCount++; appendMessage('user',      m.content, '', [], []); }}
+      else if (m.role === 'assistant') {{ msgCount++; appendMessage('assistant', m.content, '', [], []); }}
+    }});
+    updateMsgCount(msgCount);
+    setActiveItem(id);
+  }}
+
+  async function deleteSession(evt, id) {{
+    evt.stopPropagation();
+    if (!confirm('Delete this chat?')) return;
+    await fetch('/chat/session/' + id, {{method: 'DELETE'}});
+    sessionList = sessionList.filter(s => s.id !== id);
+    if (sessionId === id) newSession();
+    else renderHistory();
+  }}
+
+  async function loadSessionList() {{
+    try {{
+      const res  = await fetch('/chat/sessions');
+      if (!res.ok) return;
+      const data = await res.json();
+      sessionList = data.map(s => ({{id: s.id, title: s.title}}));
+      renderHistory();
+    }} catch(e) {{}}
   }}
 
   function toggleSidebar() {{ document.getElementById('sidebar').classList.toggle('collapsed'); }}
@@ -935,6 +1006,9 @@ def chat_ui():
     row.scrollIntoView({{behavior:'smooth'}});
     return row;
   }}
+
+  // ── Boot ──────────────────────────────────────────────────────────────────
+  loadSessionList();
 
   function newSession() {{
     sessionId = null; msgCount = 0;
@@ -1071,7 +1145,12 @@ def chat_session():
     if not message:
         return jsonify({"error": "message is required"}), 400
 
-    history = _sessions.setdefault(session_id, [])
+    username = session.get("username", "__anon__")
+    user_store = _chat_store.setdefault(username, {})
+    sess_data  = user_store.setdefault(session_id, {"title": "", "messages": [], "updated_at": ""})
+    history = sess_data["messages"]
+    # keep legacy in-memory dict in sync
+    _sessions[session_id] = history
 
     if image_b64:
         # deepseek-chat is text-only; note the image but only pass the text
@@ -1098,6 +1177,12 @@ def chat_session():
         return jsonify({"error": str(e)}), 500
 
     history.append({"role": "assistant", "content": result["content"]})
+
+    # Persist: update title (first user message, max 60 chars) and timestamp
+    if not sess_data["title"]:
+        sess_data["title"] = message[:60] + ("…" if len(message) > 60 else "")
+    sess_data["updated_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+    _save_history(_chat_store)
 
     tool_calls = result.get("tool_calls_made") or []
 
@@ -1126,7 +1211,40 @@ def chat_session():
 @login_required
 def clear_session(session_id: str):
     _sessions.pop(session_id, None)
+    username = session.get("username", "__anon__")
+    _chat_store.get(username, {}).pop(session_id, None)
+    _save_history(_chat_store)
     return jsonify({"session_id": session_id, "cleared": True})
+
+
+@app.get("/chat/sessions")
+@login_required
+def list_sessions():
+    """Return list of sessions for the logged-in user, newest first."""
+    username   = session.get("username", "__anon__")
+    user_store = _chat_store.get(username, {})
+    items = [
+        {"id": sid, "title": data.get("title") or sid, "updated_at": data.get("updated_at", "")}
+        for sid, data in user_store.items()
+    ]
+    items.sort(key=lambda x: x["updated_at"], reverse=True)
+    return jsonify(items)
+
+
+@app.get("/chat/sessions/<session_id>")
+@login_required
+def get_session(session_id: str):
+    """Return full message history for one session."""
+    username  = session.get("username", "__anon__")
+    sess_data = _chat_store.get(username, {}).get(session_id)
+    if not sess_data:
+        return jsonify({"error": "not found"}), 404
+    return jsonify({
+        "id":         session_id,
+        "title":      sess_data.get("title", ""),
+        "updated_at": sess_data.get("updated_at", ""),
+        "messages":   sess_data.get("messages", []),
+    })
 
 
 # ──────────────────────────── /file/parse ────────────────────────────────────
