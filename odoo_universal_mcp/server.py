@@ -60,6 +60,25 @@ app = Flask(__name__)
 app.json.ensure_ascii = False
 app.secret_key = cfg.secret_key
 
+
+@app.errorhandler(Exception)
+def _handle_any_exception(e):
+    """Catch-all: ensure every unhandled exception returns JSON, never HTML."""
+    _log.exception("Unhandled exception in request %s %s", request.method, request.path)
+    return Response(
+        json.dumps({"error": str(e), "type": type(e).__name__}),
+        status=500,
+        content_type="application/json; charset=utf-8",
+    )
+
+
+@app.errorhandler(404)
+def _handle_404(e):
+    if request.path.startswith(("/chat", "/connect", "/mcp", "/v1", "/file", "/health", "/tools")):
+        return jsonify({"error": "Not found"}), 404
+    return Response(str(e), status=404, content_type="text/plain")
+
+
 # ── shared singletons ─────────────────────────────────────────────────────────
 _odoo: OdooClient | None = None
 
@@ -1441,15 +1460,21 @@ def chat_session():
     username = session.get("username", "__anon__")
     user_store = _chat_store.setdefault(username, {})
     sess_data  = user_store.setdefault(session_id, {"title": "", "messages": [], "updated_at": ""})
+    # Guard: old/corrupt sessions may lack "messages" key
+    if "messages" not in sess_data or not isinstance(sess_data["messages"], list):
+        sess_data["messages"] = []
     history = sess_data["messages"]
     # keep legacy in-memory dict in sync
     _sessions[session_id] = history
 
     if image_b64:
         # deepseek-chat is text-only; note the image but only pass the text
-        import base64 as _b64
-        raw = _b64.b64decode(image_b64)
-        size_kb = round(len(raw) / 1024, 1)
+        try:
+            import base64 as _b64
+            raw = _b64.b64decode(image_b64)
+            size_kb = round(len(raw) / 1024, 1)
+        except Exception:
+            size_kb = 0
         user_content = (
             f"{message}\n\n"
             f"[Note: The user also attached an image ({image_mime}, {size_kb} KB) "
@@ -1509,7 +1534,16 @@ def chat_session():
     result["history_length"] = len(history)
     result["open_records"]   = open_records
     result["exports"]        = exports
-    return jsonify(result)
+
+    # Use json.dumps with default=str to safely handle datetime/Decimal objects
+    # from Odoo XML-RPC that are not natively JSON-serializable.
+    try:
+        import json as _json
+        resp_body = _json.dumps(result, default=str, ensure_ascii=False)
+        return Response(resp_body, content_type="application/json; charset=utf-8")
+    except Exception as e:
+        _log.exception("Response serialization error")
+        return jsonify({"error": f"Response build error: {e}"}), 500
 
 
 @app.delete("/chat/session/<session_id>")
