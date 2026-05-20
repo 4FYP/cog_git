@@ -968,13 +968,21 @@ def chat_ui():
         headers: {{'Content-Type': 'application/json'}},
         body:    JSON.stringify(payload)
       }});
-      if (res.status === 302 || res.redirected || res.headers.get('content-type','').indexOf('text/html') >= 0) {{
+      // Only redirect on genuine auth failures, not server errors
+      if (res.redirected) {{
         typing.remove(); window.location.href = '/login'; return;
       }}
-      const data = await res.json();
+      let data;
+      try {{ data = await res.json(); }} catch(_) {{
+        typing.remove();
+        appendMessage('error', '⚠️ Server error (status ' + res.status + '). Please try again.', '', [], []);
+        document.getElementById('send').disabled = false;
+        document.getElementById('input').focus();
+        return;
+      }}
       typing.remove();
 
-      if (data.error === 'session_expired') {{
+      if (res.status === 401 || data.error === 'session_expired') {{
         window.location.href = '/login'; return;
       }} else if (data.error === 'not_connected') {{
         disableChat(); openConnect();
