@@ -23,3 +23,4 @@ jobs:
         script: |
           cd /opt/cognitive_ai
           git pull origin main
+          sudo systemctl restart cognitive_ai
