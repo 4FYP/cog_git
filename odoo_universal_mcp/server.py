@@ -773,8 +773,8 @@ def chat_ui():
 
     <div id="input-area">
       <div class="input-wrap">
-        <textarea id="input" rows="1" placeholder="Ask anything about your Odoo data…"></textarea>
-        <button id="send" onclick="sendMessage()" title="Send (Enter)">
+        <textarea id="input" rows="1" placeholder="Connect to Odoo first using ＋ New Connection…" disabled></textarea>
+        <button id="send" onclick="sendMessage()" title="Send (Enter)" disabled>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
             <line x1="22" y1="2" x2="11" y2="13"></line>
             <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
@@ -949,10 +949,10 @@ def chat_ui():
       userDisplay = msg + '\\n📄 ' + fc.filename + ' (' + fc.total + ' rows)';
       const headerLine = '| ' + fc.headers.join(' | ') + ' |';
       const sepLine    = '|' + fc.headers.map(() => '---').join('|') + '|';
-      const dataLines  = fc.rows.slice(0, 200).map(r => '| ' + r.join(' | ') + ' |');
+      const dataLines  = fc.rows.slice(0, 1000).map(r => '| ' + r.join(' | ') + ' |');
       const table      = [headerLine, sepLine, ...dataLines].join('\\n');
       payload.message  = msg + '\\n\\n[Attached: **' + fc.filename + '** — ' + fc.total + ' rows]\\n\\n' + table
-        + (fc.total > 200 ? '\\n*(... ' + (fc.total-200) + ' more rows)*' : '')
+        + (fc.total > 1000 ? '\\n*(... ' + (fc.total-1000) + ' more rows not shown)*' : '')
         + '\\n\\nPlease process this file according to my request above.';
       clearFile();
     }}
@@ -1052,7 +1052,10 @@ def chat_ui():
   async function loadSession(id) {{
     if (id === sessionId) return;
     const res  = await fetch('/chat/sessions/' + id);
-    if (!res.ok) return;
+    if (!res.ok) {{
+      if (res.status === 401) {{ window.location.href = '/login'; }}
+      return;
+    }}
     const data = await res.json();
     sessionId = id;
     msgCount  = 0;
@@ -1060,8 +1063,10 @@ def chat_ui():
     const msgs = document.getElementById('messages');
     msgs.innerHTML = '';
     (data.messages || []).forEach(m => {{
-      if (m.role === 'user')      {{ msgCount++; appendMessage('user',      m.content, '', [], []); }}
-      else if (m.role === 'assistant') {{ msgCount++; appendMessage('assistant', m.content, '', [], []); }}
+      const content = (typeof m.content === 'string' && m.content) ? m.content : null;
+      if (!content) return;  // skip null/empty/non-string (e.g. tool_calls messages)
+      if (m.role === 'user')      {{ msgCount++; appendMessage('user',      content, '', [], []); }}
+      else if (m.role === 'assistant') {{ msgCount++; appendMessage('assistant', content, '', [], []); }}
     }});
     updateMsgCount(msgCount);
     setActiveItem(id);
@@ -1096,6 +1101,17 @@ def chat_ui():
 
   function useChip(text) {{ document.getElementById('input').value = text; sendMessage(); }}
 
+  // ── simple markdown renderer ──────────────────────────────────────────────
+  function renderMarkdown(text) {{
+    if (!text) return '';
+    return text
+      .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+      .replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>')
+      .replace(/\*(.+?)\*/g,'<em>$1</em>')
+      .replace(/`([^`]+)`/g,'<code>$1</code>')
+      .replace(/\\n/g,'<br>');
+  }}
+
   // ── appendMessage ─────────────────────────────────────────────────────────
   function appendMessage(role, text, extra, openLinks, exports, imageUrl) {{
     const row = document.createElement('div');
@@ -1107,10 +1123,14 @@ def chat_ui():
     body.className = 'msg-body';
     const bubble = document.createElement('div');
     bubble.className = 'msg-bubble';
-    text.split('\\n').forEach((line, i) => {{
-      if (i > 0) bubble.appendChild(document.createElement('br'));
-      bubble.appendChild(document.createTextNode(line));
-    }});
+    if (role === 'assistant' || role === 'error') {{
+      bubble.innerHTML = renderMarkdown(text || '');
+    }} else {{
+      (text || '').split('\\n').forEach((line, i) => {{
+        if (i > 0) bubble.appendChild(document.createElement('br'));
+        bubble.appendChild(document.createTextNode(line));
+      }});
+    }}
     if (imageUrl) {{
       const img = document.createElement('img'); img.className = 'user-img'; img.src = imageUrl;
       bubble.appendChild(img);
@@ -1481,7 +1501,7 @@ def chat_session():
     # Top-level export downloads
     exports = [
         tc["result"] for tc in tool_calls
-        if tc.get("tool") == "export_to_csv"
+        if tc.get("tool") in ("export_to_csv", "create_excel_file")
         and isinstance(tc.get("result"), dict) and tc["result"].get("content_b64")
     ]
 
@@ -1582,7 +1602,7 @@ def file_parse():
         rows    = all_rows[1:]
         return jsonify({
             "headers":  headers,
-            "rows":     rows[:500],
+            "rows":     rows[:1000],
             "total":    len(rows),
             "filename": body.get("file_name", "file"),
         })

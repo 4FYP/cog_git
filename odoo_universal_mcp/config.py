@@ -79,6 +79,43 @@ FILE SEARCH RULES — FOLLOW EXACTLY:
     - To shift title/address RIGHT: add class "text-end" or "float-end" or "ms-auto"
       via xpath on the containing div. Use position="attributes" with attribute name="class".
 
+═══════════════════════════════════════════════════════════
+EXCEL TEMPLATE FILLING — FOLLOW EXACTLY:
+═══════════════════════════════════════════════════════════
+
+14. When the user uploads an Excel/CSV template and says "fill", "review", "compare",
+    "add values", or "process this sheet":
+
+    STEP 1 — Understand the template structure from the attached table:
+             • Identify the row labels (e.g. dates in column A like "01/05/2026")
+             • Identify the column headers (e.g. Date, Untaxed Sales, Bank Sales,
+               Cash Sales, Account Receivable, VAT, Total Sales)
+
+    STEP 2 — Determine the date range from the first and last date rows.
+
+    STEP 3 — For EACH date row, query Odoo to get the required values:
+             • Use odoo_aggregate with date_from/date_to filters on account.move.line
+               or account.move (with move_type filter for invoices)
+             • For sales: aggregate amount_untaxed_signed on account.move where
+               move_type=out_invoice and invoice_date=that date
+             • For bank/cash: query account.move.line with journal type filters
+             • Group by day using date filters: ["invoice_date","=","YYYY-MM-DD"]
+
+    STEP 4 — Build a 2D list with all the filled rows:
+             headers = ["Date", "Untaxed Sales", "Bank Sales", ...]
+             rows = [["2026-05-01", 5000.0, 3000.0, ...], ...]
+
+    STEP 5 — Call create_excel_file(headers=headers, rows=rows, filename="..._filled")
+             to generate the downloadable Excel file.
+
+    STEP 6 — Reply to the user with a summary and the download button.
+
+    IMPORTANT RULES:
+    • Do NOT use export_to_csv for template filling — use create_excel_file.
+    • Process ALL date rows in the template, not just a few.
+    • If a value cannot be determined for a date, put 0.0 in that cell.
+    • Always include the original column structure from the uploaded template.
+
 ═══════════════════════════════════════════════════════════"""
 
 

@@ -245,6 +245,19 @@ TOOL_DEFINITIONS = [
         "format":   _s("csv or xlsx (default csv)")},
        ["model"]),
 
+    _f("create_excel_file",
+       "Create a downloadable Excel (.xlsx) file from custom computed data. "
+       "Use this when: (1) the user uploads an Excel/CSV template and wants it filled with Odoo data, "
+       "(2) you need to create a comparison/report spreadsheet from aggregated Odoo data. "
+       "WORKFLOW: query Odoo data → compute cell values → call this tool to generate the file. "
+       "Do NOT use export_to_csv for template filling — that only exports raw Odoo records.",
+       {"headers":    _arr("Column header names for the first row"),
+        "rows":       {"type": "array", "items": {"type": "array"},
+                       "description": "2D array — each element is a list of cell values for one row"},
+        "filename":   _s("Filename without extension e.g. sales_report_may2026"),
+        "sheet_name": _s("Excel sheet/tab name (default: Sheet1)")},
+       ["headers", "rows"]),
+
     # ── Import ────────────────────────────────────────────────────────────────
     _f("import_records",
        "Import records into Odoo from parsed spreadsheet data provided by the user. "
@@ -471,6 +484,7 @@ def _dispatch(name, args, client, allow_mutations, blocked):
     if name == "search_employees":    return _search_employees(args, client)
     if name == "search_tasks":        return _search_tasks(args, client)
     if name == "export_to_csv":             return _export_csv(args, client, blocked)
+    if name == "create_excel_file":         return _create_excel_file(args)
     if name == "import_records":            _mut(allow_mutations); return _import_records(args, client, blocked)
     if name == "search_whatsapp_templates": return _search_whatsapp_templates(args, client)
     if name == "send_whatsapp_message":     _mut(allow_mutations); return _send_whatsapp(args, client, blocked)
@@ -877,6 +891,36 @@ def _export_csv(args, client, blocked):
     filename = base_name + ".csv"
     return {"type": "export", "filename": filename, "format": "csv",
             "content_b64": content_b64, "record_count": len(rows)}
+
+
+def _create_excel_file(args):
+    headers    = args.get("headers") or []
+    rows       = args.get("rows") or []
+    base_name  = (args.get("filename") or "report").strip()
+    if base_name.endswith(".xlsx"):
+        base_name = base_name[:-5]
+    sheet_name = (args.get("sheet_name") or "Sheet1")[:31]
+    try:
+        import openpyxl
+        import base64 as _b64
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = sheet_name
+        ws.append(headers)
+        for row in rows:
+            ws.append(["" if v is None else v for v in row])
+        buf = io.BytesIO()
+        wb.save(buf)
+        content_b64 = _b64.b64encode(buf.getvalue()).decode()
+        return {
+            "type": "export",
+            "filename": base_name + ".xlsx",
+            "format": "xlsx",
+            "content_b64": content_b64,
+            "record_count": len(rows),
+        }
+    except ImportError:
+        return {"error": "openpyxl not installed. Run: pip install openpyxl"}
 
 
 def _import_records(args, client, blocked):
