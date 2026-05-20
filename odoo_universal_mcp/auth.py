@@ -131,6 +131,10 @@ def login_required(f):
             return f(*args, **kwargs)
         if session.get("username"):
             return f(*args, **kwargs)
+        # Return JSON for API/AJAX calls instead of HTML redirect
+        if request.is_json or request.headers.get("Accept", "").startswith("application/json"):
+            from flask import jsonify
+            return jsonify({"error": "session_expired", "redirect": "/login"}), 401
         return redirect(f"/login?next={request.path}")
     return decorated
 

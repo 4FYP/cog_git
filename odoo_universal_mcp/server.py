@@ -511,6 +511,62 @@ def admin_config_save():
         return jsonify({"error": str(e)}), 500
 
 
+@app.get("/connect/status")
+@login_required
+def connect_status():
+    """Return whether the current session has an active Odoo connection."""
+    return jsonify({
+        "connected": bool(session.get("conn_url")),
+        "url":  session.get("conn_url", ""),
+        "db":   session.get("conn_db", ""),
+        "user": session.get("conn_user", ""),
+    })
+
+
+@app.post("/connect/save")
+@login_required
+def connect_save():
+    """Verify credentials against Odoo and store connection in session."""
+    body     = request.get_json(silent=True) or {}
+    url      = (body.get("url")      or "").rstrip("/")
+    db       = (body.get("db")       or "").strip()
+    username = (body.get("username") or "").strip()
+    password = body.get("password")  or ""
+    if not all([url, db, username, password]):
+        return jsonify({"error": "All fields are required"}), 400
+    try:
+        common = xmlrpc.client.ServerProxy(f"{url}/xmlrpc/2/common", allow_none=True)
+        uid    = common.authenticate(db, username, password, {})
+    except Exception as e:
+        return jsonify({"error": f"Cannot reach Odoo: {e}"}), 400
+    if not uid:
+        return jsonify({"error": "Invalid username or password for this database."}), 401
+    session["conn_url"]      = url
+    session["conn_db"]       = db
+    session["conn_user"]     = username
+    session["conn_password"] = password
+    session["conn_uid"]      = uid
+    _log.info("Session connection set: %s @ %s (%s)", username, url, db)
+    return jsonify({"ok": True, "uid": uid})
+
+
+@app.post("/connect/test")
+@login_required
+def connect_test():
+    """Test if an Odoo URL+DB is reachable (no credentials needed)."""
+    body = request.get_json(silent=True) or {}
+    url  = (body.get("url") or "").rstrip("/")
+    db   = (body.get("db") or "").strip()
+    if not url or not db:
+        return jsonify({"error": "URL and database are required"}), 400
+    try:
+        common  = xmlrpc.client.ServerProxy(f"{url}/xmlrpc/2/common", allow_none=True)
+        version = common.version()
+        return jsonify({"ok": True, "version": version.get("server_version", "")})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
+
+
 @app.get("/chat")
 @login_required
 def chat_ui():
@@ -630,6 +686,34 @@ def chat_ui():
     .cfg-ok{{background:#0a1a0a;border:1px solid #1a3a1a;color:#4ade80;border-radius:6px;padding:.4rem .8rem;font-size:.78rem;margin:.4rem 1.2rem 0}}
     .cfg-err{{background:#1a0a0a;border:1px solid #3d1a1a;color:#f87171;border-radius:6px;padding:.4rem .8rem;font-size:.78rem;margin:.4rem 1.2rem 0}}
     a{{color:#6366f1;text-decoration:none}} a:hover{{text-decoration:underline}}
+    /* ── New Connection modal ─────────────────────────────────────────── */
+    .conn-overlay{{display:none;position:fixed;inset:0;background:rgba(0,0,0,.72);z-index:2000;align-items:center;justify-content:center}}
+    .conn-overlay.open{{display:flex}}
+    .conn-modal{{background:#111;border:1px solid #222;border-radius:14px;width:480px;max-width:calc(100vw - 2rem);box-shadow:0 24px 64px rgba(0,0,0,.9)}}
+    .conn-hd{{padding:1.2rem 1.4rem .5rem;display:flex;align-items:flex-start;justify-content:space-between}}
+    .conn-hd-text h2{{font-size:1rem;font-weight:700;color:#f0f0f0;margin:0 0 .2rem}}
+    .conn-hd-text p{{font-size:.75rem;color:#777;margin:0}}
+    .conn-x{{background:none;border:none;color:#555;cursor:pointer;font-size:1rem;padding:.1rem .4rem;border-radius:4px}}
+    .conn-x:hover{{color:#ccc;background:#1a1a1a}}
+    .conn-body{{padding:.8rem 1.4rem .4rem}}
+    .conn-status{{font-size:.78rem;padding:.45rem .8rem;border-radius:7px;margin-bottom:.85rem}}
+    .conn-status.ok{{background:#0a1a0a;color:#4ade80;border:1px solid #1a3a1a}}
+    .conn-status.err{{background:#1a0a0a;color:#f87171;border:1px solid #3d1a1a}}
+    .conn-row{{display:flex;flex-direction:column;gap:.22rem;margin-bottom:.85rem}}
+    .conn-row label{{font-size:.74rem;font-weight:600;color:#bbb}}
+    .conn-row input{{background:#0a0a0a;border:1px solid #2a2a2a;border-radius:8px;padding:.5rem .85rem;color:#e0e0e0;font-size:.85rem;outline:none;width:100%;box-sizing:border-box;transition:border-color .15s}}
+    .conn-row input:focus{{border-color:#6366f1}}
+    .conn-row input::placeholder{{color:#444}}
+    .conn-step2{{display:none}}
+    .conn-step2.visible{{display:block}}
+    .conn-ft{{padding:.6rem 1.4rem 1.2rem;display:flex;gap:.6rem;justify-content:flex-end}}
+    .conn-btn{{background:#6366f1;color:#fff;border:none;border-radius:8px;padding:.5rem 1.4rem;cursor:pointer;font-size:.85rem;font-weight:600;transition:background .15s}}
+    .conn-btn:hover:not(:disabled){{background:#4f46e5}}
+    .conn-btn:disabled{{opacity:.45;cursor:not-allowed}}
+    .conn-cancel{{background:none;border:1px solid #2a2a2a;color:#888;border-radius:8px;padding:.5rem 1.1rem;cursor:pointer;font-size:.85rem}}
+    .conn-cancel:hover{{background:#1a1a1a;color:#ccc}}
+    .tb-connect{{background:#6366f1;color:#fff;border:none;border-radius:7px;padding:.28rem .8rem;font-size:.78rem;font-weight:600;cursor:pointer;margin-left:.5rem;transition:background .15s}}
+    .tb-connect:hover{{background:#4f46e5}}
   </style>
 </head>
 <body>
@@ -647,7 +731,7 @@ def chat_ui():
     <div class="sb-bottom">
       <a class="sb-link" href="/tools" target="_blank">🔧 Tools</a>
       <a class="sb-link" href="/health" target="_blank">💚 Health</a>
-      {'<button class="sb-link" onclick="openConfig()">⚙ Settings</button>' if is_admin else ''}
+      <button class="sb-link" onclick="openConfig()">⚙ Settings</button>
       <a class="sb-link" href="/logout">🚪 Logout</a>
       <div class="sb-avatar">
         <div class="sb-av-circle">{initials}</div>
@@ -662,6 +746,7 @@ def chat_ui():
       <span id="tb-title">New Chat</span>
       <span class="tb-badge" id="tb-msgcount" style="display:none">0 msgs</span>
       <a class="tb-link" href="/mcp" target="_blank">MCP</a>
+      <button class="tb-connect" onclick="openConnect()">＋ New Connection</button>
       <button class="tb-new" onclick="newSession()">＋ New</button>
     </div>
 
@@ -720,6 +805,48 @@ def chat_ui():
       <div class="cfg-ft">
         <button class="cfg-cancel" onclick="closeConfig()">Cancel</button>
         <button class="cfg-save" id="cfgSaveBtn" onclick="saveConfig()">Save &amp; Apply</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- New Connection Modal -->
+  <div class="conn-overlay" id="connOverlay" onclick="if(event.target===this)closeConnect()">
+    <div class="conn-modal">
+      <div class="conn-hd">
+        <div class="conn-hd-text">
+          <h2>New Odoo Connection</h2>
+          <p>Configure your ERP integration in two steps.</p>
+        </div>
+        <button class="conn-x" onclick="closeConnect()">✕</button>
+      </div>
+      <div class="conn-body">
+        <div id="connStatus" class="conn-status" style="display:none"></div>
+        <!-- Step 1: URL + DB -->
+        <div id="connStep1">
+          <div class="conn-row">
+            <label>Odoo URL *</label>
+            <input id="cUrl" type="url" placeholder="https://your-odoo-instance.com"/>
+          </div>
+          <div class="conn-row">
+            <label>Odoo Database Name *</label>
+            <input id="cDb" type="text" placeholder="your_database_name"/>
+          </div>
+        </div>
+        <!-- Step 2: Credentials (shown after successful connection test) -->
+        <div class="conn-step2" id="connStep2">
+          <div class="conn-row">
+            <label>Odoo Username *</label>
+            <input id="cUser" type="text" placeholder="admin@example.com" autocomplete="username"/>
+          </div>
+          <div class="conn-row">
+            <label>Odoo Password *</label>
+            <input id="cPass" type="password" placeholder="Enter password" autocomplete="current-password"/>
+          </div>
+        </div>
+      </div>
+      <div class="conn-ft">
+        <button class="conn-cancel" onclick="closeConnect()">Cancel</button>
+        <button class="conn-btn" id="connBtn" onclick="connNextStep()">Test Connection</button>
       </div>
     </div>
   </div>
@@ -841,10 +968,17 @@ def chat_ui():
         headers: {{'Content-Type': 'application/json'}},
         body:    JSON.stringify(payload)
       }});
+      if (res.status === 302 || res.redirected || res.headers.get('content-type','').indexOf('text/html') >= 0) {{
+        typing.remove(); window.location.href = '/login'; return;
+      }}
       const data = await res.json();
       typing.remove();
 
-      if (data.error && !data.content) {{
+      if (data.error === 'session_expired') {{
+        window.location.href = '/login'; return;
+      }} else if (data.error === 'not_connected') {{
+        disableChat(); openConnect();
+      }} else if (data.error && !data.content) {{
         appendMessage('error', '⚠️ ' + data.error, '', [], []);
       }} else {{
         sessionId = data.session_id;
@@ -1009,6 +1143,7 @@ def chat_ui():
 
   // ── Boot ──────────────────────────────────────────────────────────────────
   loadSessionList();
+  checkConnection();
 
   function newSession() {{
     sessionId = null; msgCount = 0;
@@ -1065,7 +1200,129 @@ def chat_ui():
     el.innerHTML='<div class="cfg-'+type+'">'+text+'</div>';
     if(type==='ok') setTimeout(()=>{{el.innerHTML='';}},4000);
   }}
-  document.addEventListener('keydown', e=>{{ if(e.key==='Escape') closeConfig(); }});
+  document.addEventListener('keydown', e=>{{ if(e.key==='Escape') {{ closeConfig(); closeConnect(); }} }});
+
+  // ── New Connection modal ──────────────────────────────────────────────────
+  let connStep = 1;
+
+  function openConnect() {{
+    connStep = 1;
+    document.getElementById('connOverlay').classList.add('open');
+    document.getElementById('connStep1').style.display = '';
+    document.getElementById('connStep2').classList.remove('visible');
+    document.getElementById('connBtn').textContent = 'Test Connection';
+    document.getElementById('connBtn').disabled = false;
+    document.getElementById('connStatus').style.display = 'none';
+    document.getElementById('cUrl').value = '';
+    document.getElementById('cDb').value = '';
+    document.getElementById('cUser').value = '';
+    document.getElementById('cPass').value = '';
+    document.getElementById('cUrl').focus();
+  }}
+
+  function closeConnect() {{ document.getElementById('connOverlay').classList.remove('open'); }}
+
+  function showConnStatus(type, msg) {{
+    const el = document.getElementById('connStatus');
+    el.className = 'conn-status ' + type;
+    el.textContent = msg;
+    el.style.display = '';
+  }}
+
+  async function connNextStep() {{
+    const btn = document.getElementById('connBtn');
+    if (connStep === 1) {{
+      const url = document.getElementById('cUrl').value.trim();
+      const db  = document.getElementById('cDb').value.trim();
+      if (!url || !db) {{ showConnStatus('err', 'Please fill in both fields.'); return; }}
+      btn.disabled = true; btn.textContent = 'Testing…';
+      try {{
+        const res  = await fetch('/connect/test', {{
+          method: 'POST',
+          headers: {{'Content-Type': 'application/json'}},
+          body: JSON.stringify({{url, db}})
+        }});
+        const data = await res.json();
+        if (data.error) {{
+          showConnStatus('err', '⚠ ' + data.error);
+          btn.disabled = false; btn.textContent = 'Test Connection';
+        }} else {{
+          showConnStatus('ok', '✓ Connected to Odoo ' + (data.version || '') + '. Enter your credentials below.');
+          connStep = 2;
+          document.getElementById('connStep2').classList.add('visible');
+          btn.disabled = false; btn.textContent = 'Save & Connect';
+          document.getElementById('cUser').focus();
+        }}
+      }} catch(e) {{
+        showConnStatus('err', '⚠ Network error: ' + e.message);
+        btn.disabled = false; btn.textContent = 'Test Connection';
+      }}
+    }} else {{
+      const url  = document.getElementById('cUrl').value.trim();
+      const db   = document.getElementById('cDb').value.trim();
+      const user = document.getElementById('cUser').value.trim();
+      const pass = document.getElementById('cPass').value;
+      if (!user || !pass) {{ showConnStatus('err', 'Please enter username and password.'); return; }}
+      btn.disabled = true; btn.textContent = 'Connecting…';
+      try {{
+        const res  = await fetch('/connect/save', {{
+          method: 'POST',
+          headers: {{'Content-Type': 'application/json'}},
+          body: JSON.stringify({{url, db, username: user, password: pass}})
+        }});
+        const data = await res.json();
+        if (data.error) {{
+          showConnStatus('err', '⚠ ' + data.error);
+          btn.disabled = false; btn.textContent = 'Save & Connect';
+        }} else {{
+          showConnStatus('ok', '✓ Connected! You can now start chatting.');
+          setTimeout(() => {{ closeConnect(); enableChat(); }}, 1000);
+        }}
+      }} catch(e) {{
+        showConnStatus('err', '⚠ ' + e.message);
+        btn.disabled = false; btn.textContent = 'Save & Connect';
+      }}
+    }}
+  }}
+
+  async function checkConnection() {{
+    try {{
+      const res  = await fetch('/connect/status');
+      const data = await res.json();
+      if (data.connected) {{ enableChat(); }} else {{ disableChat(); }}
+    }} catch(e) {{ disableChat(); }}
+  }}
+
+  function enableChat() {{
+    const inp  = document.getElementById('input');
+    const send = document.getElementById('send');
+    inp.disabled  = false;
+    send.disabled = false;
+    inp.placeholder = 'Ask anything about your Odoo data…';
+    const banner = document.getElementById('not-connected-banner');
+    if (banner) banner.remove();
+  }}
+
+  function disableChat() {{
+    const inp  = document.getElementById('input');
+    const send = document.getElementById('send');
+    inp.disabled  = true;
+    send.disabled = true;
+    inp.placeholder = 'Connect to Odoo first using ＋ New Connection…';
+    // Show banner if not already there
+    if (!document.getElementById('not-connected-banner')) {{
+      const msgs = document.getElementById('messages');
+      const banner = document.createElement('div');
+      banner.id = 'not-connected-banner';
+      banner.style.cssText = 'position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1rem;background:rgba(255,255,255,.92);z-index:10';
+      banner.innerHTML = '<div style="font-size:2rem">🔌</div>'
+        + '<div style="font-size:1rem;font-weight:700;color:#111">Not connected to Odoo</div>'
+        + '<div style="font-size:.85rem;color:#6b7280">Click <strong>＋ New Connection</strong> in the top bar to get started.</div>'
+        + '<button onclick="openConnect()" style="background:#6366f1;color:#fff;border:none;border-radius:8px;padding:.5rem 1.4rem;cursor:pointer;font-size:.85rem;font-weight:600">＋ New Connection</button>';
+      msgs.style.position = 'relative';
+      msgs.appendChild(banner);
+    }}
+  }}
 
   document.getElementById('input').addEventListener('keydown', e => {{
     if (e.key === 'Enter' && !e.shiftKey) {{ e.preventDefault(); sendMessage(); }}
@@ -1145,6 +1402,14 @@ def chat_session():
     if not message:
         return jsonify({"error": "message is required"}), 400
 
+    # Require an active session connection
+    conn_url  = session.get("conn_url")
+    conn_db   = session.get("conn_db")
+    conn_user = session.get("conn_user")
+    conn_pass = session.get("conn_password")
+    if not conn_url:
+        return jsonify({"error": "not_connected"}), 403
+
     username = session.get("username", "__anon__")
     user_store = _chat_store.setdefault(username, {})
     sess_data  = user_store.setdefault(session_id, {"title": "", "messages": [], "updated_at": ""})
@@ -1170,7 +1435,19 @@ def chat_session():
     history.append({"role": "user", "content": user_content})
 
     try:
-        agent  = make_agent()
+        sess_client = OdooClient(url=conn_url, db=conn_db, username=conn_user, password=conn_pass)
+        agent = DeepSeekAgent(
+            api_key=cfg.deepseek_api_key,
+            api_base=cfg.deepseek_api_base,
+            model=cfg.deepseek_model,
+            temperature=cfg.temperature,
+            max_tokens=cfg.max_tokens,
+            max_iterations=cfg.max_iterations,
+            client=sess_client,
+            allow_mutations=cfg.allow_mutations,
+            blocked_models=cfg.blocked_models,
+            system_prompt=cfg.system_prompt,
+        )
         result = agent.chat(history)
     except Exception as e:
         _log.exception("Chat session error")
