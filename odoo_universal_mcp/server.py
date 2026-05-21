@@ -142,6 +142,8 @@ def route_agent(message: str, client) -> tuple:
 
 # ─────────────────────────── /login  /logout  /admin ─────────────────────────
 
+
+
 _CARD_CSS = """
     *{{box-sizing:border-box;margin:0;padding:0}}
     body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;
@@ -149,9 +151,8 @@ _CARD_CSS = """
           justify-content:center;min-height:100vh}}
     .card{{background:#0d0d0d;border:1px solid #1c1c1c;border-radius:14px;
            padding:2.5rem 2rem;width:100%;max-width:400px;box-shadow:0 24px 64px rgba(0,0,0,.6)}}
-    .logo{{width:48px;height:48px;background:linear-gradient(135deg,#6366f1,#8b5cf6);
-           border-radius:14px;display:flex;align-items:center;justify-content:center;
-           font-size:1.5rem;margin:0 auto 1.2rem}}
+    .logo{{display:flex;align-items:center;justify-content:center;margin:0 auto 1.2rem}}
+    .logo img{{width:180px;height:auto;display:block}}
     h1{{font-size:1.25rem;font-weight:700;color:#fff;text-align:center;margin-bottom:.3rem}}
     .sub{{color:#444;font-size:.82rem;text-align:center;margin-bottom:1.8rem;line-height:1.5}}
     .sub strong{{color:#6366f1}}
@@ -179,12 +180,12 @@ _SETUP_HTML = """<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
-  <title>CF AI — Connect to Odoo</title>
+  <title>CognitiveForce_AI — Connect to Odoo</title>
   <style>{css}</style>
 </head>
 <body>
   <div class="card">
-    <div class="logo">🤖</div>
+    <div class="logo"><img src="{logo_url}" alt="CognitiveForce_AI"></div>
     <div class="step-badge">
       <div class="step active"></div>
       <div class="step"></div>
@@ -203,18 +204,18 @@ _SETUP_HTML = """<!DOCTYPE html>
     </form>
   </div>
 </body>
-</html>""".format(css=_CARD_CSS)
+</html>""".format(css=_CARD_CSS, logo_url="/logo.gif")
 
 _LOGIN_HTML = """<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
-  <title>CF AI — Sign In</title>
+  <title>CognitiveForce_AI — Sign In</title>
   <style>{css}</style>
 </head>
 <body>
   <div class="card">
-    <div class="logo">🤖</div>
+    <div class="logo"><img src="{logo_url}" alt="CognitiveForce_AI"></div>
     <div class="step-badge">
       <div class="step done"></div>
       <div class="step active"></div>
@@ -234,7 +235,7 @@ _LOGIN_HTML = """<!DOCTYPE html>
     <a class="back" href="/setup">← Change database</a>
   </div>
 </body>
-</html>""".format(css=_CARD_CSS)
+</html>""".format(css=_CARD_CSS, logo_url="/logo.gif")
 
 _ADMIN_HTML = """<!DOCTYPE html>
 <html>
@@ -303,6 +304,13 @@ def setup_page():
         odoo_db=cfg.odoo_db or "",
         error="",
     ), content_type="text/html")
+
+
+@app.get("/logo.gif")
+def serve_logo():
+    path = Path(__file__).parent / "CognitiveForce.gif"
+    return Response(path.read_bytes(), content_type="image/gif",
+                    headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.post("/setup")
@@ -671,7 +679,7 @@ def chat_ui():
 
     if not is_logged_in:
         _welcome_html = (
-            '<div class="wlc-icon">🔌</div>'
+            '<div class="wlc-icon"><img src="/logo.gif" alt="CognitiveForce_AI"></div>'
             '<h2 style="color:#6366f1">Connect to Odoo</h2>'
             '<p>Enter your Odoo server details and credentials to start chatting.</p>'
             '<div class="wlc-chips">'
@@ -683,16 +691,10 @@ def chat_ui():
         _input_hint        = 'Click <strong>⚙ Setup DB</strong> in the top bar to connect to Odoo'
     else:
         _welcome_html = (
-            '<div class="wlc-icon">🤖</div>'
+            '<div class="wlc-icon"><img src="/logo.gif" alt="CognitiveForce_AI"></div>'
             '<h2>What can I help with?</h2>'
             '<p>Ask anything about your Odoo data — search records, run reports, or operate Odoo using natural language.</p>'
-            '<div class="wlc-chips">'
-            "<button class=\"wlc-chip\" onclick=\"useChip('How many sale orders are in draft state?')\">📊 Sale orders in draft</button>"
-            "<button class=\"wlc-chip\" onclick=\"useChip('Show me the top 10 customers by name')\">👥 Top 10 customers</button>"
-            "<button class=\"wlc-chip\" onclick=\"useChip('List all open GitHub issues')\">🐙 Open GitHub issues</button>"
-            "<button class=\"wlc-chip\" onclick=\"useChip('Total sales grouped by customer')\">💰 Sales by customer</button>"
-            "<button class=\"wlc-chip\" onclick=\"useChip('Show all products with stock below 5')\">📦 Low stock products</button>"
-            '</div>'
+            ''
         )
         _input_placeholder = "Ask anything about your Odoo data…"
         _input_disabled    = ""
@@ -702,7 +704,7 @@ def chat_ui():
 <html>
 <head>
   <meta charset="utf-8">
-  <title>CF AI – Odoo Assistant</title>
+  <title>CognitiveForce_AI – Odoo Assistant</title>
   <style>
     *{{box-sizing:border-box;margin:0;padding:0}}
     body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;background:#fff;color:#1a1a1a;height:100vh;display:flex;overflow:hidden}}
@@ -711,7 +713,8 @@ def chat_ui():
     #sidebar{{width:240px;min-width:240px;background:#f9f9fb;border-right:1px solid #e5e7eb;display:flex;flex-direction:column;height:100vh;transition:transform .2s}}
     #sidebar.collapsed{{transform:translateX(-240px);position:absolute;z-index:200}}
     .sb-brand{{padding:1rem 1rem .75rem;display:flex;align-items:center;gap:.6rem;border-bottom:1px solid #e5e7eb}}
-    .sb-logo{{width:28px;height:28px;background:linear-gradient(135deg,#6366f1,#8b5cf6);border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:.9rem;flex-shrink:0}}
+    .sb-logo{{display:flex;align-items:center;flex-shrink:0;overflow:hidden}}
+    .sb-logo img{{width:72px;height:auto;display:block}}
     .sb-brand-name{{font-size:.9rem;font-weight:700;color:#1a1a1a}}
     .sb-brand-sub{{font-size:.68rem;color:#9ca3af;margin-top:1px}}
     .sb-new{{margin:10px 10px 0;background:#fff;border:1px solid #e0e0e0;border-radius:8px;color:#555;font-size:.82rem;padding:.55rem .8rem;cursor:pointer;display:flex;align-items:center;gap:.5rem;transition:background .15s;width:calc(100% - 20px)}}
@@ -756,7 +759,8 @@ def chat_ui():
 
     /* ── Welcome ── */
     #welcome{{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:2rem 1rem;text-align:center}}
-    .wlc-icon{{width:52px;height:52px;background:linear-gradient(135deg,#6366f1,#8b5cf6);border-radius:16px;display:flex;align-items:center;justify-content:center;font-size:1.6rem;margin:0 auto 1rem}}
+    .wlc-icon{{display:flex;align-items:center;justify-content:center;margin:0 auto 1rem}}
+    .wlc-icon img{{width:220px;height:auto;display:block}}
     #welcome h2{{font-size:1.4rem;font-weight:700;color:#1a1a1a;margin-bottom:.4rem}}
     #welcome p{{font-size:.85rem;color:#6b7280;max-width:360px;line-height:1.5}}
     .wlc-chips{{display:flex;flex-wrap:wrap;gap:.5rem;justify-content:center;margin-top:1.2rem;max-width:520px}}
@@ -871,23 +875,22 @@ def chat_ui():
   <!-- ── Sidebar ─────────────────────────────────────────────────────── -->
   <aside id="sidebar">
     <div class="sb-brand">
-      <div class="sb-logo">🤖</div>
+      <div class="sb-logo"><img src="/logo.gif" alt="CognitiveForce_AI"></div>
       <div>
-        <div class="sb-brand-name">CF AI</div>
+        <div class="sb-brand-name">CognitiveForce_AI</div>
         <div class="sb-brand-sub">{connected_db}</div>
       </div>
     </div>
 
     <button class="sb-new" onclick="newSession()">
-      <span>＋</span> New Chat <kbd>⌘N</kbd>
+      New Chat
     </button>
 
     <div class="sb-section">Recent</div>
     <div id="sb-history"></div>
 
     <div class="sb-bottom">
-      <a class="sb-link" href="/tools" target="_blank">🔧 Tools</a>
-      <a class="sb-link" href="/health" target="_blank">💚 Health</a>
+      <a class="sb-link" href="/rag" target="_blank">📚 Knowledge Base</a>
       {'<button class="sb-link" onclick="openConfig()">⚙ Settings</button>' if is_admin else ''}
       {_sidebar_auth_btn}
       <div class="sb-avatar">
@@ -903,9 +906,7 @@ def chat_ui():
       <button class="tb-ham" onclick="toggleSidebar()" title="Toggle sidebar">☰</button>
       <span id="tb-title">New Chat</span>
       <span class="tb-badge" id="tb-msgcount" style="display:none">0 msgs</span>
-      <a class="tb-link" href="/mcp" target="_blank">MCP</a>
       <button class="tb-setup" onclick="openSetupDB()">{'🔌 Connect to Odoo' if not is_logged_in else '⚙ Setup DB'}</button>
-      <button class="tb-new" onclick="newSession()">＋ New</button>
     </div>
 
     <div id="messages">
@@ -1267,16 +1268,10 @@ def chat_ui():
     const welcome = document.createElement('div');
     welcome.id = 'welcome';
     welcome.innerHTML = `
-      <div class="wlc-icon">🤖</div>
+      <div class="wlc-icon"><img src="/logo.gif" alt="CognitiveForce_AI"></div>
       <h2>What can I help with?</h2>
       <p>Ask anything about your Odoo data — search records, run reports, or operate Odoo using natural language.</p>
-      <div class="wlc-chips">
-        <button class="wlc-chip" onclick="useChip('How many sale orders are in draft state?')">📊 Sale orders in draft</button>
-        <button class="wlc-chip" onclick="useChip('Show me the top 10 customers by name')">👥 Top 10 customers</button>
-        <button class="wlc-chip" onclick="useChip('List all open GitHub issues')">🐙 Open GitHub issues</button>
-        <button class="wlc-chip" onclick="useChip('Total sales grouped by customer')">💰 Sales by customer</button>
-        <button class="wlc-chip" onclick="useChip('Show all products with stock below 5')">📦 Low stock products</button>
-      </div>`;
+      `;
     msgs.appendChild(welcome);
   }}
 
@@ -1654,6 +1649,22 @@ def chat_session():
     else:
         user_content = message
 
+    # ── RAG context injection ──────────────────────────────────────────────────
+    try:
+        from .rag import search as _rag_search
+        rag_hits = _rag_search(message, n_results=4).get("results", [])
+        if rag_hits:
+            ctx_blocks = "\n\n".join(
+                f"[Source: {h['filename']}]\n{h['text']}" for h in rag_hits
+            )
+            user_content = (
+                f"<knowledge_base>\n{ctx_blocks}\n</knowledge_base>\n\n"
+                f"Use the knowledge above if relevant to answer:\n{user_content}"
+            )
+            _log.info("RAG: injected %d chunks for query '%s…'", len(rag_hits), message[:50])
+    except Exception as _rag_err:
+        _log.debug("RAG injection skipped: %s", _rag_err)
+
     history.append({"role": "user", "content": user_content})
 
     try:
@@ -1766,6 +1777,172 @@ def file_parse():
     except Exception as e:
         _log.exception("File parse error")
         return jsonify({"error": f"Failed to parse file: {e}"}), 500
+
+
+# ──────────────────────────── /rag/* ─────────────────────────────────────────
+
+@app.post("/rag/upload")
+@login_required
+def rag_upload():
+    """
+    Upload a document into the RAG knowledge base.
+    Body: {"file_b64": "<base64>", "file_name": "manual.pdf", "file_mime": "application/pdf"}
+    Also accepts plain-text body: {"text": "...", "filename": "note.txt"}
+    """
+    import base64
+    from .rag import add_document, pdf_to_text
+
+    body      = request.get_json(silent=True) or {}
+    file_name = (body.get("file_name") or body.get("filename") or "document.txt").strip()
+    file_b64  = body.get("file_b64", "")
+    raw_text  = body.get("text", "")
+
+    try:
+        if file_b64:
+            raw = base64.b64decode(file_b64)
+            fn  = file_name.lower()
+            if fn.endswith(".pdf"):
+                text = pdf_to_text(raw)
+            else:
+                text = raw.decode("utf-8-sig", errors="replace")
+        elif raw_text:
+            text = raw_text
+        else:
+            return jsonify({"error": "Provide file_b64 or text"}), 400
+
+        result = add_document(file_name, text)
+        return jsonify(result)
+    except Exception as e:
+        _log.exception("RAG upload error")
+        return jsonify({"error": str(e)}), 500
+
+
+@app.get("/rag/documents")
+@login_required
+def rag_list():
+    """List all indexed documents."""
+    from .rag import list_documents
+    return jsonify({"documents": list_documents()})
+
+
+@app.delete("/rag/documents/<doc_id>")
+@login_required
+def rag_delete(doc_id: str):
+    """Delete a document by doc_id."""
+    from .rag import delete_document
+    return jsonify(delete_document(doc_id))
+
+
+@app.get("/rag")
+@login_required
+def rag_ui():
+    """Simple Knowledge Base management page."""
+    html = """<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>CognitiveForce_AI – Knowledge Base</title>
+  <style>
+    *{box-sizing:border-box;margin:0;padding:0}
+    body{font-family:system-ui,sans-serif;background:#f9f9fb;color:#1a1a1a;padding:2rem}
+    h1{font-size:1.2rem;font-weight:700;margin-bottom:1.5rem}
+    nav{margin-bottom:1.5rem}
+    nav a{color:#6366f1;text-decoration:none;font-size:.85rem;margin-right:1rem}
+    .card{background:#fff;border:1px solid #e5e7eb;border-radius:10px;padding:1.4rem;margin-bottom:1.5rem;max-width:680px}
+    h2{font-size:.9rem;font-weight:700;color:#374151;margin-bottom:1rem}
+    label{display:block;font-size:.78rem;color:#555;margin-bottom:.3rem;margin-top:.7rem}
+    input[type=file],input[type=text]{width:100%;border:1px solid #e0e0e0;border-radius:6px;padding:.45rem .7rem;font-size:.85rem;background:#fff;color:#1a1a1a}
+    button{background:#6366f1;color:#fff;border:none;border-radius:6px;padding:.45rem 1rem;font-size:.82rem;cursor:pointer;margin-top:.8rem;font-weight:600}
+    button:hover{background:#4f46e5}
+    button.danger{background:#dc2626}
+    button.danger:hover{background:#b91c1c}
+    .msg{border-radius:6px;padding:.45rem .8rem;font-size:.8rem;margin-top:.7rem;display:none}
+    .msg.ok{display:block;background:#f0fdf4;border:1px solid #bbf7d0;color:#16a34a}
+    .msg.err{display:block;background:#fef2f2;border:1px solid #fecaca;color:#dc2626}
+    table{width:100%;border-collapse:collapse;font-size:.82rem}
+    th,td{border:1px solid #e5e7eb;padding:.4rem .7rem;text-align:left}
+    th{background:#f3f4f6;color:#6b7280;font-weight:600}
+    #doc-table tr td:last-child{text-align:center}
+  </style>
+</head>
+<body>
+  <nav><a href="/chat">← Back to Chat</a></nav>
+  <h1>📚 Knowledge Base</h1>
+
+  <div class="card">
+    <h2>Upload Document</h2>
+    <label>File (PDF, TXT, CSV)</label>
+    <input type="file" id="fileInput" accept=".pdf,.txt,.csv,.md">
+    <div id="uploadMsg" class="msg"></div>
+    <button onclick="uploadDoc()">Upload & Index</button>
+  </div>
+
+  <div class="card">
+    <h2>Indexed Documents</h2>
+    <table>
+      <thead><tr><th>Filename</th><th>Chunks</th><th>Doc ID</th><th>Action</th></tr></thead>
+      <tbody id="doc-table"><tr><td colspan=4 style="color:#9ca3af">Loading…</td></tr></tbody>
+    </table>
+  </div>
+
+<script>
+  async function loadDocs() {
+    const res  = await fetch('/rag/documents');
+    const data = await res.json();
+    const tbody = document.getElementById('doc-table');
+    if (!data.documents || !data.documents.length) {
+      tbody.innerHTML = '<tr><td colspan=4 style="color:#9ca3af">No documents indexed yet.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = data.documents.map(d => `
+      <tr>
+        <td>${d.filename}</td>
+        <td>${d.chunks}</td>
+        <td style="font-family:monospace;font-size:.75rem">${d.doc_id}</td>
+        <td><button class="danger" onclick="deleteDoc('${d.doc_id}')">Delete</button></td>
+      </tr>`).join('');
+  }
+
+  async function uploadDoc() {
+    const file = document.getElementById('fileInput').files[0];
+    const msg  = document.getElementById('uploadMsg');
+    if (!file) { showMsg(msg, 'err', 'Select a file first.'); return; }
+    const reader = new FileReader();
+    reader.onload = async e => {
+      const b64 = btoa(String.fromCharCode(...new Uint8Array(e.target.result)));
+      try {
+        const res  = await fetch('/rag/upload', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({file_b64: b64, file_name: file.name, file_mime: file.type})
+        });
+        const data = await res.json();
+        if (data.error) showMsg(msg, 'err', '⚠ ' + data.error);
+        else { showMsg(msg, 'ok', `✓ Indexed ${data.chunks} chunks from "${data.filename}"`); loadDocs(); }
+      } catch(e) { showMsg(msg, 'err', '⚠ ' + e.message); }
+    };
+    reader.readAsArrayBuffer(file);
+  }
+
+  async function deleteDoc(doc_id) {
+    if (!confirm('Delete this document from the knowledge base?')) return;
+    const res  = await fetch('/rag/documents/' + doc_id, {method: 'DELETE'});
+    const data = await res.json();
+    if (data.error) alert('Error: ' + data.error);
+    else loadDocs();
+  }
+
+  function showMsg(el, type, text) {
+    el.className = 'msg ' + type;
+    el.textContent = text;
+    if (type === 'ok') setTimeout(() => el.className = 'msg', 4000);
+  }
+
+  loadDocs();
+</script>
+</body>
+</html>"""
+    return Response(html, content_type="text/html")
 
 
 # ──────────────────────── /v1/chat/completions (OpenAI-compatible) ────────────

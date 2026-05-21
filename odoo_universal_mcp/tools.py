@@ -1979,8 +1979,8 @@ def _rag_search(args, client=None):
     query = args.get("query", "")
     k     = int(args.get("k") or 5)
     try:
-        from .rag import search_documents
-        results = search_documents(query, k=k)
+        from .rag import search as search_documents
+        results = search_documents(query, n_results=k).get("results", [])
         return {"results": results}
     except Exception as e:
         return {"error": str(e), "results": []}
