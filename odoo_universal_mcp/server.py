@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 import xmlrpc.client
 from datetime import datetime
@@ -60,23 +61,45 @@ app = Flask(__name__)
 app.json.ensure_ascii = False
 app.secret_key = cfg.secret_key
 
-# ── shared singletons ─────────────────────────────────────────────────────────
-_odoo: OdooClient | None = None
+# ── Per-session OdooClient pool ────────────────────────────────────────────────
+# Key: "{url}|{db}|{username}"  →  (OdooClient, last_used_timestamp)
+_odoo_pool: dict[str, tuple] = {}
+_pool_lock  = threading.Lock()
+_POOL_TTL   = 1800   # seconds idle before eviction (30 min)
 
 # In-memory session store: {session_id: [messages]}
 _sessions: dict[str, list] = {}
 
 
 def get_odoo() -> OdooClient:
-    global _odoo
-    if _odoo is None:
-        _odoo = OdooClient(
-            url=cfg.odoo_url,
-            db=cfg.odoo_db,
-            username=cfg.odoo_user,
-            password=cfg.odoo_password,
-        )
-    return _odoo
+    """Return the OdooClient for the current user's session, creating one if needed."""
+    url      = (session.get("odoo_url")      or cfg.odoo_url      or "").rstrip("/")
+    db       = (session.get("odoo_db")       or cfg.odoo_db       or "")
+    username = (session.get("username")      or cfg.odoo_user     or "")
+    password = (session.get("odoo_password") or cfg.odoo_password or "")
+    key      = f"{url}|{db}|{username}"
+
+    with _pool_lock:
+        entry = _odoo_pool.get(key)
+        if entry:
+            _odoo_pool[key] = (entry[0], time.time())   # refresh TTL
+            return entry[0]
+        client = OdooClient(url=url, db=db, username=username, password=password)
+        _odoo_pool[key] = (client, time.time())
+        _log.info("Pool: new client for %s@%s  pool_size=%d", username, db, len(_odoo_pool))
+        return client
+
+
+def _pool_cleanup_worker():
+    """Background thread: evict idle OdooClient connections every 5 minutes."""
+    while True:
+        time.sleep(300)
+        now = time.time()
+        with _pool_lock:
+            stale = [k for k, (_, ts) in _odoo_pool.items() if now - ts > _POOL_TTL]
+            for k in stale:
+                del _odoo_pool[k]
+                _log.info("Pool: evicted idle connection %s", k)
 
 
 def make_agent() -> DeepSeekAgent:
@@ -345,25 +368,35 @@ def login_post():
     except Exception:
         role = "user"
 
-    session["username"] = email
-    session["role"]     = role
-    session["uid"]      = uid
-    session["odoo_url"] = url
-    session["odoo_db"]  = db
-    session.permanent   = True
+    session["username"]     = email
+    session["role"]         = role
+    session["uid"]          = uid
+    session["odoo_url"]     = url
+    session["odoo_db"]      = db
+    session["odoo_password"] = password
+    session.permanent       = True
     _log.info("Odoo login: %s uid=%s role=%s db=%s", email, uid, role, db)
     return redirect(request.args.get("next") or "/chat")
 
 
 @app.get("/logout")
 def logout():
-    user = session.pop("username", None)
-    session.pop("role",      None)
-    session.pop("uid",       None)
-    session.pop("odoo_url",  None)
-    session.pop("odoo_db",   None)
-    session.pop("setup_url", None)
-    session.pop("setup_db",  None)
+    user = session.pop("username",      None)
+    url  = session.pop("odoo_url",      None)
+    db   = session.pop("odoo_db",       None)
+    session.pop("role",          None)
+    session.pop("uid",           None)
+    session.pop("odoo_password", None)
+    session.pop("setup_url",     None)
+    session.pop("setup_db",      None)
+
+    # Evict this user's pool entry immediately on logout
+    if user and url and db:
+        key = f"{url.rstrip('/')}|{db}|{user}"
+        with _pool_lock:
+            if _odoo_pool.pop(key, None):
+                _log.info("Pool: evicted on logout — %s", key)
+
     if user:
         _log.info("Logout: %s", user)
     return redirect("/chat")
@@ -409,14 +442,15 @@ def connect_login():
         role = "admin" if is_admin else "user"
     except Exception:
         role = "user"
-    session["username"] = email
-    session["role"]     = role
-    session["uid"]      = uid
-    session["odoo_url"] = url
-    session["odoo_db"]  = db
-    session["setup_url"] = url
-    session["setup_db"]  = db
-    session.permanent   = True
+    session["username"]      = email
+    session["role"]          = role
+    session["uid"]           = uid
+    session["odoo_url"]      = url
+    session["odoo_db"]       = db
+    session["odoo_password"] = password
+    session["setup_url"]     = url
+    session["setup_db"]      = db
+    session.permanent        = True
     _log.info("connect_login: %s uid=%s role=%s db=%s", email, uid, role, db)
     return jsonify(ok=True, role=role)
 
@@ -549,7 +583,6 @@ def _update_env_and_reload(updates: dict):
 
     ep.write_text("\n".join(new_lines) + "\n")
 
-    global _odoo
     odoo_changed = False
     for k, v in updates.items():
         if not v or v == "***":
@@ -571,7 +604,10 @@ def _update_env_and_reload(updates: dict):
         elif k == "GIT_USER_EMAIL":    cfg.git_user_email = v
 
     if odoo_changed:
-        _odoo = None  # force fresh connection on next request
+        # Clear pool entries that used the old cfg defaults so they reconnect fresh
+        with _pool_lock:
+            _odoo_pool.clear()
+        _log.info("Pool: cleared after config change")
 
 
 @app.get("/admin/config")
@@ -2002,8 +2038,12 @@ def main():
     _log.info("  Model → %s", cfg.deepseek_model)
     _log.info("  MCP   → http://%s:%s/mcp", cfg.host, cfg.port)
     _log.info("  Chat  → http://%s:%s/chat", cfg.host, cfg.port)
+    _log.info("  Mode  → multi-user / per-session OdooClient pool (TTL=%ds)", _POOL_TTL)
 
-    app.run(host=cfg.host, port=cfg.port, debug=False)
+    # Start background pool cleanup thread
+    threading.Thread(target=_pool_cleanup_worker, daemon=True, name="pool-cleanup").start()
+
+    app.run(host=cfg.host, port=cfg.port, debug=False, threaded=True)
 
 
 if __name__ == "__main__":
