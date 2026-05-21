@@ -366,7 +366,7 @@ def logout():
     session.pop("setup_db",  None)
     if user:
         _log.info("Logout: %s", user)
-    return redirect("/setup")
+    return redirect("/chat")
 
 
 @app.post("/connect/test")
@@ -613,12 +613,55 @@ def admin_config_save():
 # ─────────────────────────────── /chat ───────────────────────────────────────
 
 @app.get("/chat")
-@login_required
 def chat_ui():
-    """Browser chat UI — send messages to DeepSeek + Odoo via a simple web page."""
-    is_admin = session.get("role") == "admin"
-    username = session.get("username", "User")
-    initials = "".join(p[0].upper() for p in username.split()[:2]) or username[:2].upper()
+    """Browser chat UI — accessible unauthenticated; shows Setup DB modal when not logged in."""
+    is_logged_in = bool(session.get("username"))
+    is_admin     = session.get("role") == "admin"
+    username     = session.get("username", "")
+    initials     = ("".join(p[0].upper() for p in username.split()[:2]) or username[:2].upper()) if username else "?"
+    connected_db = session.get("odoo_db") or cfg.odoo_db or ""
+
+    _confirm_msg = "Sign out and disconnect from Odoo?"
+    if is_logged_in:
+        _sidebar_auth_btn = (
+            '<a class="sb-link sb-logout" href="/logout"'
+            f' onclick="return confirm(\'{_confirm_msg}\')">🚪 Logout</a>'
+        )
+    else:
+        _sidebar_auth_btn = (
+            '<button class="sb-link" onclick="openSetupDB()"'
+            ' style="color:#6366f1;font-weight:600">🔌 Connect to Odoo</button>'
+        )
+
+    if not is_logged_in:
+        _welcome_html = (
+            '<div class="wlc-icon">🔌</div>'
+            '<h2 style="color:#6366f1">Connect to Odoo</h2>'
+            '<p>Enter your Odoo server details and credentials to start chatting.</p>'
+            '<div class="wlc-chips">'
+            '<button class="wlc-chip" style="background:#ede9fe;border-color:#c4b5fd;color:#4338ca;font-weight:600" onclick="openSetupDB()">🔌 Connect Now</button>'
+            '</div>'
+        )
+        _input_placeholder = "Connect to Odoo first — click ⚙ Setup DB above…"
+        _input_disabled    = "disabled"
+        _input_hint        = 'Click <strong>⚙ Setup DB</strong> in the top bar to connect to Odoo'
+    else:
+        _welcome_html = (
+            '<div class="wlc-icon">🤖</div>'
+            '<h2>What can I help with?</h2>'
+            '<p>Ask anything about your Odoo data — search records, run reports, or operate Odoo using natural language.</p>'
+            '<div class="wlc-chips">'
+            "<button class=\"wlc-chip\" onclick=\"useChip('How many sale orders are in draft state?')\">📊 Sale orders in draft</button>"
+            "<button class=\"wlc-chip\" onclick=\"useChip('Show me the top 10 customers by name')\">👥 Top 10 customers</button>"
+            "<button class=\"wlc-chip\" onclick=\"useChip('List all open GitHub issues')\">🐙 Open GitHub issues</button>"
+            "<button class=\"wlc-chip\" onclick=\"useChip('Total sales grouped by customer')\">💰 Sales by customer</button>"
+            "<button class=\"wlc-chip\" onclick=\"useChip('Show all products with stock below 5')\">📦 Low stock products</button>"
+            '</div>'
+        )
+        _input_placeholder = "Ask anything about your Odoo data…"
+        _input_disabled    = ""
+        _input_hint        = "Enter to send · Shift+Enter for new line"
+
     html = f"""<!DOCTYPE html>
 <html>
 <head>
@@ -653,6 +696,8 @@ def chat_ui():
     .sb-avatar{{display:flex;align-items:center;gap:.5rem;padding:.4rem .5rem;border-radius:6px;margin-top:4px}}
     .sb-av-circle{{width:26px;height:26px;background:#e5e7eb;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:.72rem;font-weight:700;color:#555;flex-shrink:0}}
     .sb-av-name{{font-size:.78rem;color:#444;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+    .sb-logout{{color:#b91c1c!important}}
+    .sb-logout:hover{{color:#dc2626!important;background:#fef2f2!important}}
 
     /* ── Main ── */
     #main{{flex:1;display:flex;flex-direction:column;height:100vh;overflow:hidden;background:#fff}}
@@ -793,7 +838,7 @@ def chat_ui():
       <div class="sb-logo">🤖</div>
       <div>
         <div class="sb-brand-name">CF AI</div>
-        <div class="sb-brand-sub">{cfg.odoo_db}</div>
+        <div class="sb-brand-sub">{connected_db}</div>
       </div>
     </div>
 
@@ -808,9 +853,10 @@ def chat_ui():
       <a class="sb-link" href="/tools" target="_blank">🔧 Tools</a>
       <a class="sb-link" href="/health" target="_blank">💚 Health</a>
       {'<button class="sb-link" onclick="openConfig()">⚙ Settings</button>' if is_admin else ''}
+      {_sidebar_auth_btn}
       <div class="sb-avatar">
         <div class="sb-av-circle">{initials}</div>
-        <div class="sb-av-name">{username}</div>
+        <div class="sb-av-name">{'<span style="color:#9ca3af;font-size:.72rem">Not connected</span>' if not is_logged_in else username}</div>
       </div>
     </div>
   </aside>
@@ -822,22 +868,13 @@ def chat_ui():
       <span id="tb-title">New Chat</span>
       <span class="tb-badge" id="tb-msgcount" style="display:none">0 msgs</span>
       <a class="tb-link" href="/mcp" target="_blank">MCP</a>
-      <button class="tb-setup" onclick="openSetupDB()">⚙ Setup DB</button>
+      <button class="tb-setup" onclick="openSetupDB()">{'🔌 Connect to Odoo' if not is_logged_in else '⚙ Setup DB'}</button>
       <button class="tb-new" onclick="newSession()">＋ New</button>
     </div>
 
     <div id="messages">
       <div id="welcome">
-        <div class="wlc-icon">🤖</div>
-        <h2>What can I help with?</h2>
-        <p>Ask anything about your Odoo data — search records, run reports, or operate Odoo using natural language.</p>
-        <div class="wlc-chips">
-          <button class="wlc-chip" onclick="useChip('How many sale orders are in draft state?')">📊 Sale orders in draft</button>
-          <button class="wlc-chip" onclick="useChip('Show me the top 10 customers by name')">👥 Top 10 customers</button>
-          <button class="wlc-chip" onclick="useChip('List all open GitHub issues')">🐙 Open GitHub issues</button>
-          <button class="wlc-chip" onclick="useChip('Total sales grouped by customer')">💰 Sales by customer</button>
-          <button class="wlc-chip" onclick="useChip('Show all products with stock below 5')">📦 Low stock products</button>
-        </div>
+        {_welcome_html}
       </div>
     </div>
 
@@ -849,15 +886,15 @@ def chat_ui():
 
     <div id="input-area">
       <div class="input-wrap">
-        <textarea id="input" rows="1" placeholder="Ask anything about your Odoo data…"></textarea>
-        <button id="send" onclick="sendMessage()" title="Send (Enter)">
+        <textarea id="input" rows="1" placeholder="{_input_placeholder}" {_input_disabled}></textarea>
+        <button id="send" onclick="sendMessage()" title="Send (Enter)" {_input_disabled}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
             <line x1="22" y1="2" x2="11" y2="13"></line>
             <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
           </svg>
         </button>
       </div>
-      <div class="input-hint">Enter to send · Shift+Enter for new line</div>
+      <div class="input-hint">{_input_hint}</div>
     </div>
   </div>
 
@@ -1283,6 +1320,12 @@ def chat_ui():
 
   document.addEventListener('keydown', e => {{ if (e.key === 'Escape') {{ closeConfig(); closeSetupDB(); }} }});
 
+  // Auto-open Setup DB modal when not connected
+  const _isLoggedIn = {'false' if not is_logged_in else 'true'};
+  if (!_isLoggedIn) {{
+    window.addEventListener('DOMContentLoaded', () => openSetupDB());
+  }}
+
   // ── Setup DB Modal ─────────────────────────────────────────────────────────
   function openSetupDB() {{
     document.getElementById('setupOverlay').classList.add('open');
@@ -1447,11 +1490,11 @@ def chat_ui():
         <div id="setupMsg1" class="sdb-msg"></div>
         <div class="sdb-field">
           <label>Odoo URL <span style="color:#555;font-weight:400">*</span></label>
-          <input id="sUrl" type="url" placeholder="https://your-odoo-instance.com" value="{cfg.odoo_url}" autocomplete="off"/>
+          <input id="sUrl" type="url" placeholder="https://your-odoo-instance.com" autocomplete="off"/>
         </div>
         <div class="sdb-field">
           <label>Odoo Database Name <span style="color:#555;font-weight:400">*</span></label>
-          <input id="sDb" type="text" placeholder="your_database_name" value="{cfg.odoo_db}" autocomplete="off"/>
+          <input id="sDb" type="text" placeholder="your_database_name" autocomplete="off"/>
         </div>
         <div class="sdb-actions">
           <button class="sdb-btn-primary" id="setupTestBtn" onclick="testSetupConnection()">Test Connection →</button>
