@@ -77,7 +77,7 @@ AGENT_PROFILES: dict[str, dict] = {
         'model':          os.getenv('AGENT_WRITE_MODEL',          _default_model),
         'temperature':    float(os.getenv('AGENT_WRITE_TEMP',     '0.0')),
         'max_tokens':     int(os.getenv('AGENT_WRITE_TOKENS',     '4096')),
-        'max_iterations': int(os.getenv('AGENT_WRITE_ITERS',      '10')),
+        'max_iterations': int(os.getenv('AGENT_WRITE_ITERS',      '20')),
         'use_tools':      True,
     },
     'reasoning': {

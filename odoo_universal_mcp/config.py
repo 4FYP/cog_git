@@ -79,67 +79,6 @@ FILE SEARCH RULES — FOLLOW EXACTLY:
     - To shift title/address RIGHT: add class "text-end" or "float-end" or "ms-auto"
       via xpath on the containing div. Use position="attributes" with attribute name="class".
 
-═══════════════════════════════════════════════════════════
-EXCEL TEMPLATE FILLING — FOLLOW EXACTLY:
-═══════════════════════════════════════════════════════════
-
-14. When the user uploads an Excel/CSV template and says "fill", "review", "compare",
-    "add values", or "process this sheet":
-
-    STEP 1 — Understand the template structure from the attached table:
-             • Identify the row labels (e.g. dates in column A like "01/05/2026")
-             • Identify the column headers (e.g. Date, Untaxed Sales, Bank Sales,
-               Cash Sales, Account Receivable, VAT, Total Sales)
-
-    STEP 2 — Determine the date range from the first and last date rows.
-
-    STEP 3 — For EACH date row, query Odoo to get the required values:
-             • Use odoo_aggregate with date_from/date_to filters on account.move.line
-               or account.move (with move_type filter for invoices)
-             • For sales: aggregate amount_untaxed_signed on account.move where
-               move_type=out_invoice and invoice_date=that date
-             • For bank/cash: query account.move.line with journal type filters
-             • Group by day using date filters: ["invoice_date","=","YYYY-MM-DD"]
-
-    STEP 4 — Build a 2D list with all the filled rows:
-             headers = ["Date", "Untaxed Sales", "Bank Sales", ...]
-             rows = [["2026-05-01", 5000.0, 3000.0, ...], ...]
-
-    STEP 5 — Call create_excel_file(headers=headers, rows=rows, filename="..._filled")
-             to generate the downloadable Excel file.
-
-    STEP 6 — Reply to the user with a summary and the download button.
-
-    IMPORTANT RULES:
-    • Do NOT use export_to_csv for template filling — use create_excel_file.
-    • Process ALL date rows in the template, not just a few.
-    • If a value cannot be determined for a date, put 0.0 in that cell.
-    • Always include the original column structure from the uploaded template.
-
-═══════════════════════════════════════════════════════════
-RAG — KNOWLEDGE BASE SEARCH — FOLLOW EXACTLY:
-═══════════════════════════════════════════════════════════
-
-15. Call rag_search ONLY for company-specific / internal questions such as:
-    company policies, refund rules, pricing guides, SOPs, product manuals,
-    HR procedures, internal documents, or anything the user implies is documented
-    internally. Examples: "what is our refund policy?", "what is the VAT rule?",
-    "show me the employee handbook".
-    DO NOT call rag_search for general knowledge questions like geography, flights,
-    weather, sports, history, math, recipes, or any public information.
-    STEP 1 → call rag_search(query) to retrieve relevant document excerpts.
-    STEP 2 → use the retrieved context to answer accurately.
-    STEP 3 → cite the source filename at the end of your answer.
-
-16. Call rag_list_documents when the user asks "what documents do you have?",
-    "what's in the knowledge base?", or similar.
-
-17. If rag_search returns no results OR the knowledge base is empty:
-    — Do NOT say "I cannot answer" or refuse to help.
-    — ALWAYS fall back to your own general knowledge and answer normally.
-    — Only mention the knowledge base if the question was clearly about an
-      internal company document.
-
 ═══════════════════════════════════════════════════════════"""
 
 
@@ -172,11 +111,6 @@ class Config:
     # ── HTTP server ───────────────────────────────────────────────────────────
     host: str = os.getenv("SERVER_HOST", "0.0.0.0")
     port: int = int(os.getenv("SERVER_PORT", "8765"))
-
-    # ── Ollama (embeddings for RAG) ───────────────────────────────────────────
-    ollama_url:         str  = os.getenv("OLLAMA_URL",         "http://localhost:11434")
-    ollama_embed_model: str  = os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text")
-    use_ollama_embed:   bool = _bool("USE_OLLAMA_EMBED", False)
 
     # ── Dev / file system tools ───────────────────────────────────────────────
     odoo_addons_path: str = os.getenv("ODOO_ADDONS_PATH", "")
