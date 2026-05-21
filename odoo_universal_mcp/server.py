@@ -34,14 +34,16 @@ import logging
 import os
 import sys
 import time
+import xmlrpc.client
 from datetime import datetime
+from pathlib import Path
 
 from flask import Flask, request, jsonify, Response, session, redirect, url_for
 
 from .config import cfg
 from .odoo_client import OdooClient
 from .agent import DeepSeekAgent
-from .tools import TOOL_DEFINITIONS, execute_tool
+from .tools import TOOL_DEFINITIONS, execute_tool, store_excel
 from .auth import (login_required, api_auth_required, require_role,
                    verify_user, ensure_default_admin, get_all_users,
                    add_user, remove_user, change_password, set_active)
@@ -92,49 +94,124 @@ def make_agent() -> DeepSeekAgent:
     )
 
 
+def route_agent(message: str, client) -> tuple:
+    """Classify message → pick agent profile → return (agent, task_type, label)."""
+    from .router import classify_task, get_profile
+    task_type = classify_task(message)
+    profile   = get_profile(task_type)
+    _log.info("Router: '%s…' → task_type=%s  agent=%s  model=%s",
+              message[:60], task_type, profile['label'], profile['model'])
+    agent = DeepSeekAgent(
+        api_key=cfg.deepseek_api_key,
+        api_base=cfg.deepseek_api_base,
+        model=profile['model'],
+        temperature=profile['temperature'],
+        max_tokens=profile['max_tokens'],
+        max_iterations=profile['max_iterations'],
+        client=client,
+        allow_mutations=cfg.allow_mutations,
+        blocked_models=cfg.blocked_models,
+        system_prompt=cfg.system_prompt,
+        use_tools=profile['use_tools'],
+    )
+    return agent, task_type, profile['label']
+
+
 # ─────────────────────────── /login  /logout  /admin ─────────────────────────
+
+_CARD_CSS = """
+    *{{box-sizing:border-box;margin:0;padding:0}}
+    body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;
+          background:#000;color:#e0e0e0;display:flex;align-items:center;
+          justify-content:center;min-height:100vh}}
+    .card{{background:#0d0d0d;border:1px solid #1c1c1c;border-radius:14px;
+           padding:2.5rem 2rem;width:100%;max-width:400px;box-shadow:0 24px 64px rgba(0,0,0,.6)}}
+    .logo{{width:48px;height:48px;background:linear-gradient(135deg,#6366f1,#8b5cf6);
+           border-radius:14px;display:flex;align-items:center;justify-content:center;
+           font-size:1.5rem;margin:0 auto 1.2rem}}
+    h1{{font-size:1.25rem;font-weight:700;color:#fff;text-align:center;margin-bottom:.3rem}}
+    .sub{{color:#444;font-size:.82rem;text-align:center;margin-bottom:1.8rem;line-height:1.5}}
+    .sub strong{{color:#6366f1}}
+    label{{display:block;font-size:.78rem;color:#555;margin-bottom:.3rem;margin-top:.9rem}}
+    input{{width:100%;background:#060606;border:1px solid #1c1c1c;border-radius:8px;
+           padding:.6rem .85rem;color:#e0e0e0;font-size:.92rem;outline:none;
+           transition:border-color .15s}}
+    input:focus{{border-color:#6366f1}}
+    .btn{{width:100%;background:#6366f1;color:#fff;border:none;border-radius:8px;
+          padding:.72rem;font-size:.95rem;cursor:pointer;font-weight:600;margin-top:1.4rem;
+          transition:background .15s}}
+    .btn:hover{{background:#4f46e5}}
+    .error{{background:#1a0808;border:1px solid #3d1a1a;color:#f87171;
+            border-radius:7px;padding:.55rem .85rem;margin-bottom:.8rem;font-size:.82rem;line-height:1.4}}
+    .back{{display:block;text-align:center;margin-top:1.1rem;font-size:.78rem;
+           color:#333;text-decoration:none;transition:color .12s}}
+    .back:hover{{color:#888}}
+    .step-badge{{display:flex;align-items:center;justify-content:center;gap:.4rem;
+                 margin-bottom:1.6rem}}
+    .step{{width:26px;height:4px;border-radius:2px;background:#1c1c1c}}
+    .step.active{{background:#6366f1}}
+    .step.done{{background:#4ade80}}"""
+
+_SETUP_HTML = """<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>CF AI — Connect to Odoo</title>
+  <style>{css}</style>
+</head>
+<body>
+  <div class="card">
+    <div class="logo">🤖</div>
+    <div class="step-badge">
+      <div class="step active"></div>
+      <div class="step"></div>
+    </div>
+    <h1>Connect to Odoo</h1>
+    <p class="sub">Enter your Odoo server details to get started</p>
+    {{error}}
+    <form method="POST" action="/setup">
+      <label>Odoo Server URL</label>
+      <input type="url" name="odoo_url" value="{{odoo_url}}"
+             placeholder="https://mycompany.odoo.com" autofocus required>
+      <label>Database Name</label>
+      <input type="text" name="odoo_db" value="{{odoo_db}}"
+             placeholder="mydb" required>
+      <button class="btn" type="submit">Continue →</button>
+    </form>
+  </div>
+</body>
+</html>""".format(css=_CARD_CSS)
 
 _LOGIN_HTML = """<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Odoo AI — Login</title>
-  <style>
-    *{{box-sizing:border-box;margin:0;padding:0}}
-    body{{font-family:system-ui,sans-serif;background:#0d1117;color:#e6edf3;
-          display:flex;align-items:center;justify-content:center;min-height:100vh}}
-    .card{{background:#161b22;border:1px solid #30363d;border-radius:12px;
-           padding:2.5rem 2rem;width:100%;max-width:380px}}
-    h1{{font-size:1.3rem;margin-bottom:.3rem;color:#e6edf3}}
-    .sub{{color:#8b949e;font-size:.85rem;margin-bottom:2rem}}
-    label{{display:block;font-size:.82rem;color:#8b949e;margin-bottom:.3rem}}
-    input{{width:100%;background:#0d1117;border:1px solid #30363d;border-radius:6px;
-           padding:.6rem .9rem;color:#e6edf3;font-size:.95rem;margin-bottom:1.1rem;outline:none}}
-    input:focus{{border-color:#58a6ff}}
-    button{{width:100%;background:#238636;color:#fff;border:none;border-radius:6px;
-            padding:.7rem;font-size:1rem;cursor:pointer;font-weight:600}}
-    button:hover{{background:#2ea043}}
-    .error{{background:#3d1a1a;border:1px solid #f85149;color:#f85149;
-            border-radius:6px;padding:.6rem .9rem;margin-bottom:1rem;font-size:.85rem}}
-    .logo{{font-size:2rem;text-align:center;margin-bottom:1rem}}
-  </style>
+  <title>CF AI — Sign In</title>
+  <style>{css}</style>
 </head>
 <body>
   <div class="card">
     <div class="logo">🤖</div>
-    <h1>Odoo AI Assistant</h1>
-    <p class="sub">Sign in to continue</p>
-    {error}
-    <form method="POST">
-      <label>Username</label>
-      <input type="text" name="username" autofocus autocomplete="username" required>
+    <div class="step-badge">
+      <div class="step done"></div>
+      <div class="step active"></div>
+    </div>
+    <h1>Sign In</h1>
+    <p class="sub">Authenticating against <strong>{{db_name}}</strong></p>
+    {{error}}
+    <form method="POST" action="/login">
+      <label>Email / Username</label>
+      <input type="text" name="email" autofocus autocomplete="username" required
+             placeholder="admin@example.com">
       <label>Password</label>
-      <input type="password" name="password" autocomplete="current-password" required>
-      <button type="submit">Sign In</button>
+      <input type="password" name="password" autocomplete="current-password"
+             required placeholder="••••••••">
+      <button class="btn" type="submit">Sign In</button>
     </form>
+    <a class="back" href="/setup">← Change database</a>
   </div>
 </body>
-</html>"""
+</html>""".format(css=_CARD_CSS)
 
 _ADMIN_HTML = """<!DOCTYPE html>
 <html>
@@ -194,36 +271,154 @@ _ADMIN_HTML = """<!DOCTYPE html>
 </html>"""
 
 
+@app.get("/setup")
+def setup_page():
+    if session.get("username"):
+        return redirect("/chat")
+    return Response(_SETUP_HTML.format(
+        odoo_url=cfg.odoo_url or "",
+        odoo_db=cfg.odoo_db or "",
+        error="",
+    ), content_type="text/html")
+
+
+@app.post("/setup")
+def setup_post():
+    url = request.form.get("odoo_url", "").strip().rstrip("/")
+    db  = request.form.get("odoo_db",  "").strip()
+    if not url or not db:
+        err = '<div class="error">Both fields are required.</div>'
+        return Response(_SETUP_HTML.format(odoo_url=url, odoo_db=db, error=err),
+                        content_type="text/html", status=400)
+    session["setup_url"] = url
+    session["setup_db"]  = db
+    return redirect("/login")
+
+
 @app.get("/login")
 def login_page():
     if session.get("username") and not request.args.get("next"):
         return redirect("/chat")
-    return Response(_LOGIN_HTML.format(error=""), content_type="text/html")
+    if not session.get("setup_db"):
+        return redirect("/setup")
+    return Response(_LOGIN_HTML.format(
+        db_name=session["setup_db"],
+        odoo_url=session["setup_url"],
+        error="",
+    ), content_type="text/html")
 
 
 @app.post("/login")
 def login_post():
-    username = request.form.get("username", "").strip()
+    email    = request.form.get("email", "").strip()
     password = request.form.get("password", "")
-    user = verify_user(username, password)
-    if user:
-        session["username"] = user["username"]
-        session["role"]     = user["role"]
-        session.permanent   = True
-        next_url = request.args.get("next") or "/chat"
-        _log.info("Login: %s (%s)", user["username"], user["role"])
-        return redirect(next_url)
-    err = '<div class="error">Invalid username or password.</div>'
-    return Response(_LOGIN_HTML.format(error=err), content_type="text/html", status=401)
+    url      = session.get("setup_url", cfg.odoo_url or "").rstrip("/")
+    db       = session.get("setup_db",  cfg.odoo_db  or "")
+
+    def _err(msg):
+        return Response(_LOGIN_HTML.format(
+            db_name=db, odoo_url=url,
+            error=f'<div class="error">{msg}</div>',
+        ), content_type="text/html", status=401)
+
+    if not email or not password:
+        return _err("Please enter your email and password.")
+
+    # ── Validate credentials against Odoo XML-RPC ──────────────────────
+    try:
+        common = xmlrpc.client.ServerProxy(f"{url}/xmlrpc/2/common", allow_none=True)
+        uid = common.authenticate(db, email, password, {})
+    except Exception as e:
+        _log.warning("Odoo connect error: %s", e)
+        return _err(f"Cannot reach Odoo server: {e}")
+
+    if not uid:
+        return _err(f"Invalid email or password for database <strong>{db}</strong>.")
+
+    # ── Determine role from Odoo groups ────────────────────────────────
+    try:
+        models = xmlrpc.client.ServerProxy(f"{url}/xmlrpc/2/object", allow_none=True)
+        is_admin = models.execute_kw(db, uid, password,
+                                     "res.users", "has_group",
+                                     ["base.group_system"])
+        role = "admin" if is_admin else "user"
+    except Exception:
+        role = "user"
+
+    session["username"] = email
+    session["role"]     = role
+    session["uid"]      = uid
+    session["odoo_url"] = url
+    session["odoo_db"]  = db
+    session.permanent   = True
+    _log.info("Odoo login: %s uid=%s role=%s db=%s", email, uid, role, db)
+    return redirect(request.args.get("next") or "/chat")
 
 
 @app.get("/logout")
 def logout():
     user = session.pop("username", None)
-    session.pop("role", None)
+    session.pop("role",      None)
+    session.pop("uid",       None)
+    session.pop("odoo_url",  None)
+    session.pop("odoo_db",   None)
+    session.pop("setup_url", None)
+    session.pop("setup_db",  None)
     if user:
         _log.info("Logout: %s", user)
-    return redirect("/login")
+    return redirect("/setup")
+
+
+@app.post("/connect/test")
+def connect_test():
+    """AJAX: test Odoo URL + DB reachability without touching the session."""
+    data = request.get_json(silent=True) or {}
+    url  = data.get("url", "").strip().rstrip("/")
+    db   = data.get("db",  "").strip()
+    if not url or not db:
+        return jsonify(ok=False, error="URL and database name are required.")
+    try:
+        common = xmlrpc.client.ServerProxy(f"{url}/xmlrpc/2/common", allow_none=True)
+        ver = common.version()
+        return jsonify(ok=True, db=db, server_version=ver.get("server_version", ""))
+    except Exception as e:
+        return jsonify(ok=False, error=str(e))
+
+
+@app.post("/connect/login")
+def connect_login():
+    """AJAX: validate Odoo credentials, store session, return JSON."""
+    data     = request.get_json(silent=True) or {}
+    url      = data.get("url",      "").strip().rstrip("/")
+    db       = data.get("db",       "").strip()
+    email    = data.get("email",    "").strip()
+    password = data.get("password", "")
+    if not all([url, db, email, password]):
+        return jsonify(ok=False, error="All fields are required.")
+    try:
+        common = xmlrpc.client.ServerProxy(f"{url}/xmlrpc/2/common", allow_none=True)
+        uid = common.authenticate(db, email, password, {})
+    except Exception as e:
+        _log.warning("connect_login Odoo error: %s", e)
+        return jsonify(ok=False, error=f"Cannot reach Odoo: {e}")
+    if not uid:
+        return jsonify(ok=False, error=f"Invalid email or password for database '{db}'.")
+    try:
+        models = xmlrpc.client.ServerProxy(f"{url}/xmlrpc/2/object", allow_none=True)
+        is_admin = models.execute_kw(db, uid, password, "res.users", "has_group", ["base.group_system"])
+        role = "admin" if is_admin else "user"
+    except Exception:
+        role = "user"
+    session["username"] = email
+    session["role"]     = role
+    session["uid"]      = uid
+    session["odoo_url"] = url
+    session["odoo_db"]  = db
+    session["setup_url"] = url
+    session["setup_db"]  = db
+    session.permanent   = True
+    _log.info("connect_login: %s uid=%s role=%s db=%s", email, uid, role, db)
+    return jsonify(ok=True, role=role)
 
 
 @app.get("/admin/users")
@@ -329,83 +524,348 @@ def list_tools():
     return jsonify({"count": len(tools), "tools": tools})
 
 
+# ────────────────────────── /admin/config (GET + POST) ───────────────────────
+
+def _env_file_path():
+    return Path(__file__).parent / ".env"
+
+def _update_env_and_reload(updates: dict):
+    """Write changed keys to .env and hot-reload cfg in memory (no restart needed)."""
+    ep = _env_file_path()
+    lines = ep.read_text().splitlines() if ep.exists() else []
+    pending = {k: v for k, v in updates.items() if v is not None and v != "***"}
+
+    new_lines = []
+    for line in lines:
+        s = line.strip()
+        if s and not s.startswith("#") and "=" in s:
+            k = s.split("=", 1)[0].strip()
+            if k in pending:
+                new_lines.append(f"{k}={pending.pop(k)}")
+                continue
+        new_lines.append(line)
+    for k, v in pending.items():
+        new_lines.append(f"{k}={v}")
+
+    ep.write_text("\n".join(new_lines) + "\n")
+
+    global _odoo
+    odoo_changed = False
+    for k, v in updates.items():
+        if not v or v == "***":
+            continue
+        if   k == "ODOO_URL":          cfg.odoo_url = v;          odoo_changed = True
+        elif k == "ODOO_DB":           cfg.odoo_db = v;           odoo_changed = True
+        elif k == "ODOO_USER":         cfg.odoo_user = v;         odoo_changed = True
+        elif k == "ODOO_PASSWORD":     cfg.odoo_password = v;     odoo_changed = True
+        elif k == "DEEPSEEK_API_KEY":  cfg.deepseek_api_key = v
+        elif k == "DEEPSEEK_MODEL":    cfg.deepseek_model = v
+        elif k == "DEEPSEEK_API_BASE": cfg.deepseek_api_base = v
+        elif k == "MAX_ITERATIONS":
+            try: cfg.max_iterations = int(v)
+            except ValueError: pass
+        elif k == "ALLOW_MUTATIONS":
+            cfg.allow_mutations = v.lower() in ("1", "true", "yes")
+        elif k == "GITHUB_TOKEN":      cfg.github_token = v
+        elif k == "GIT_USER_NAME":     cfg.git_user_name = v
+        elif k == "GIT_USER_EMAIL":    cfg.git_user_email = v
+
+    if odoo_changed:
+        _odoo = None  # force fresh connection on next request
+
+
+@app.get("/admin/config")
+@login_required
+@require_role("admin")
+def admin_config_get():
+    """Return current config as JSON; passwords/tokens are masked."""
+    def m(v): return "***" if v else ""
+    return jsonify({
+        "ODOO_URL":          cfg.odoo_url,
+        "ODOO_DB":           cfg.odoo_db,
+        "ODOO_USER":         cfg.odoo_user,
+        "ODOO_PASSWORD":     m(cfg.odoo_password),
+        "DEEPSEEK_API_KEY":  m(cfg.deepseek_api_key),
+        "DEEPSEEK_MODEL":    cfg.deepseek_model,
+        "DEEPSEEK_API_BASE": cfg.deepseek_api_base,
+        "MAX_ITERATIONS":    str(cfg.max_iterations),
+        "ALLOW_MUTATIONS":   "true" if cfg.allow_mutations else "false",
+        "GITHUB_TOKEN":      m(cfg.github_token),
+        "GIT_USER_NAME":     cfg.git_user_name,
+        "GIT_USER_EMAIL":    cfg.git_user_email,
+    })
+
+
+@app.post("/admin/config/save")
+@login_required
+@require_role("admin")
+def admin_config_save():
+    """Persist config to .env and hot-reload in memory. Admin only."""
+    body = request.get_json(silent=True) or {}
+    try:
+        _update_env_and_reload(body)
+        return jsonify({"success": True})
+    except Exception as e:
+        _log.exception("Config save error")
+        return jsonify({"error": str(e)}), 500
+
+
 # ─────────────────────────────── /chat ───────────────────────────────────────
 
 @app.get("/chat")
 @login_required
 def chat_ui():
     """Browser chat UI — send messages to DeepSeek + Odoo via a simple web page."""
+    is_admin = session.get("role") == "admin"
+    username = session.get("username", "User")
+    initials = "".join(p[0].upper() for p in username.split()[:2]) or username[:2].upper()
     html = f"""<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Odoo AI Chat</title>
+  <title>CF AI – Odoo Assistant</title>
   <style>
     *{{box-sizing:border-box;margin:0;padding:0}}
-    body{{font-family:system-ui,sans-serif;background:#0d1117;color:#e6edf3;height:100vh;display:flex;flex-direction:column}}
-    header{{background:#161b22;border-bottom:1px solid #30363d;padding:1rem 1.5rem;display:flex;align-items:center;gap:.75rem}}
-    header h1{{font-size:1.1rem;font-weight:600}}
-    .badge{{background:#238636;color:#fff;font-size:.7rem;padding:2px 8px;border-radius:10px}}
-    #messages{{flex:1;overflow-y:auto;padding:1.5rem;display:flex;flex-direction:column;gap:1rem}}
-    .msg{{max-width:75%;padding:.75rem 1rem;border-radius:12px;line-height:1.5;white-space:pre-wrap;word-break:break-word}}
-    .user{{background:#1f6feb;align-self:flex-end;border-radius:12px 12px 2px 12px}}
-    .assistant{{background:#21262d;align-self:flex-start;border-radius:12px 12px 12px 2px;border:1px solid #30363d}}
-    .tool-info{{font-size:.75rem;color:#8b949e;margin-top:.4rem}}
-    .open-btn{{display:inline-block;margin-top:.5rem;margin-right:.4rem;background:#1f6feb;color:#fff;border:none;border-radius:6px;padding:.35rem .9rem;font-size:.82rem;cursor:pointer;text-decoration:none}}
-    .open-btn:hover{{background:#388bfd;color:#fff}}
-    .dl-btn{{display:inline-block;margin-top:.5rem;margin-right:.4rem;background:#238636;color:#fff;border:none;border-radius:6px;padding:.35rem .9rem;font-size:.82rem;cursor:pointer;text-decoration:none}}
-    .dl-btn:hover{{background:#2ea043;color:#fff}}
-    .attach-bar{{background:#161b22;padding:.35rem 1.5rem;border-top:1px solid #30363d;display:flex;align-items:center;gap:.5rem;font-size:.8rem;color:#8b949e}}
+    body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;background:#fff;color:#1a1a1a;height:100vh;display:flex;overflow:hidden}}
+
+    /* ── Sidebar ── */
+    #sidebar{{width:240px;min-width:240px;background:#f9f9fb;border-right:1px solid #e5e7eb;display:flex;flex-direction:column;height:100vh;transition:transform .2s}}
+    #sidebar.collapsed{{transform:translateX(-240px);position:absolute;z-index:200}}
+    .sb-brand{{padding:1rem 1rem .75rem;display:flex;align-items:center;gap:.6rem;border-bottom:1px solid #e5e7eb}}
+    .sb-logo{{width:28px;height:28px;background:linear-gradient(135deg,#6366f1,#8b5cf6);border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:.9rem;flex-shrink:0}}
+    .sb-brand-name{{font-size:.9rem;font-weight:700;color:#1a1a1a}}
+    .sb-brand-sub{{font-size:.68rem;color:#9ca3af;margin-top:1px}}
+    .sb-new{{margin:10px 10px 0;background:#fff;border:1px solid #e0e0e0;border-radius:8px;color:#555;font-size:.82rem;padding:.55rem .8rem;cursor:pointer;display:flex;align-items:center;gap:.5rem;transition:background .15s;width:calc(100% - 20px)}}
+    .sb-new:hover{{background:#f3f4f6;border-color:#d1d5db;color:#111}}
+    .sb-new kbd{{margin-left:auto;background:#f3f4f6;border:1px solid #d1d5db;border-radius:4px;padding:1px 5px;font-size:.7rem;color:#888;font-family:inherit}}
+    .sb-section{{padding:.6rem 1rem .3rem;font-size:.65rem;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:#9ca3af}}
+    #sb-history{{flex:1;overflow-y:auto;padding:0 8px}}
+    #sb-history::-webkit-scrollbar{{width:4px}}
+    #sb-history::-webkit-scrollbar-thumb{{background:#d1d5db;border-radius:2px}}
+    .sb-item{{display:flex;align-items:center;gap:.4rem;padding:.5rem .6rem;border-radius:6px;cursor:pointer;font-size:.8rem;color:#555;transition:all .12s;margin-bottom:2px}}
+    .sb-item:hover{{background:#f3f4f6;color:#111}}
+    .sb-item.active{{background:#ede9fe;color:#4338ca;border:1px solid #c4b5fd}}
+    .sb-item-icon{{font-size:.75rem;flex-shrink:0}}
+    .sb-item-name{{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+    .sb-bottom{{border-top:1px solid #e5e7eb;padding:.7rem .7rem}}
+    .sb-link{{display:flex;align-items:center;gap:.5rem;padding:.4rem .5rem;border-radius:6px;font-size:.78rem;color:#666;cursor:pointer;text-decoration:none;background:none;border:none;width:100%;transition:all .12s}}
+    .sb-link:hover{{color:#111;background:#f3f4f6}}
+    .sb-avatar{{display:flex;align-items:center;gap:.5rem;padding:.4rem .5rem;border-radius:6px;margin-top:4px}}
+    .sb-av-circle{{width:26px;height:26px;background:#e5e7eb;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:.72rem;font-weight:700;color:#555;flex-shrink:0}}
+    .sb-av-name{{font-size:.78rem;color:#444;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+
+    /* ── Main ── */
+    #main{{flex:1;display:flex;flex-direction:column;height:100vh;overflow:hidden;background:#fff}}
+    #topbar{{height:44px;border-bottom:1px solid #e5e7eb;display:flex;align-items:center;padding:0 1rem;gap:.6rem;flex-shrink:0;background:#fff}}
+    .tb-ham{{background:none;border:none;color:#888;cursor:pointer;padding:.25rem;border-radius:4px;font-size:1rem;line-height:1}}
+    .tb-ham:hover{{color:#111;background:#f3f4f6}}
+    #tb-title{{font-size:.85rem;font-weight:600;color:#374151;flex:1;margin-left:.2rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+    .tb-badge{{background:#f3f4f6;border:1px solid #e0e0e0;color:#9ca3af;font-size:.65rem;padding:2px 7px;border-radius:8px}}
+    .tb-link{{color:#9ca3af;font-size:.75rem;text-decoration:none;padding:.2rem .4rem;border-radius:4px;transition:color .12s}}
+    .tb-link:hover{{color:#111;background:#f3f4f6}}
+    .tb-new{{background:#fff;border:1px solid #e0e0e0;color:#555;border-radius:6px;padding:.3rem .7rem;font-size:.75rem;cursor:pointer;transition:all .12s;white-space:nowrap}}
+    .tb-new:hover{{background:#f3f4f6;color:#111}}
+    .tb-setup{{background:#6366f1;border:none;color:#fff;border-radius:6px;padding:.3rem .8rem;font-size:.75rem;cursor:pointer;transition:background .15s;white-space:nowrap;font-weight:600}}
+    .tb-setup:hover{{background:#4f46e5}}
+
+    /* ── Messages ── */
+    #messages{{flex:1;overflow-y:auto;padding:1.5rem 1rem;display:flex;flex-direction:column;gap:.9rem;background:#fff}}
+    #messages::-webkit-scrollbar{{width:4px}}
+    #messages::-webkit-scrollbar-thumb{{background:#d1d5db;border-radius:2px}}
+
+    /* ── Welcome ── */
+    #welcome{{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:2rem 1rem;text-align:center}}
+    .wlc-icon{{width:52px;height:52px;background:linear-gradient(135deg,#6366f1,#8b5cf6);border-radius:16px;display:flex;align-items:center;justify-content:center;font-size:1.6rem;margin:0 auto 1rem}}
+    #welcome h2{{font-size:1.4rem;font-weight:700;color:#1a1a1a;margin-bottom:.4rem}}
+    #welcome p{{font-size:.85rem;color:#6b7280;max-width:360px;line-height:1.5}}
+    .wlc-chips{{display:flex;flex-wrap:wrap;gap:.5rem;justify-content:center;margin-top:1.2rem;max-width:520px}}
+    .wlc-chip{{background:#f9f9fb;border:1px solid #e5e7eb;border-radius:20px;padding:.4rem .9rem;font-size:.78rem;color:#555;cursor:pointer;transition:all .15s}}
+    .wlc-chip:hover{{background:#f3f4f6;border-color:#d1d5db;color:#111}}
+
+    /* ── Message bubbles ── */
+    .msg-row{{display:flex;gap:.65rem;max-width:720px;width:100%}}
+    .msg-row.user{{align-self:flex-end;flex-direction:row-reverse}}
+    .msg-row.assistant,.msg-row.error{{align-self:flex-start}}
+    .msg-av{{width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:.75rem;flex-shrink:0;margin-top:2px}}
+    .msg-av.user-av{{background:#e5e7eb;color:#555;font-weight:700;font-size:.7rem}}
+    .msg-av.ai-av{{background:linear-gradient(135deg,#6366f1,#8b5cf6);font-size:.85rem}}
+    .msg-body{{display:flex;flex-direction:column;gap:.25rem;max-width:calc(100% - 36px)}}
+    .msg-bubble{{padding:.65rem .9rem;border-radius:12px;line-height:1.6;white-space:pre-wrap;word-break:break-word;font-size:.88rem}}
+    .msg-row.user .msg-bubble{{background:#6366f1;border:none;color:#fff;border-radius:12px 12px 2px 12px}}
+    .msg-row.assistant .msg-bubble{{background:#f3f4f6;border:1px solid #e5e7eb;color:#1a1a1a;border-radius:2px 12px 12px 12px}}
+    .msg-row.error .msg-bubble{{background:#fef2f2;border:1px solid #fecaca;color:#dc2626;border-radius:12px}}
+    .msg-meta{{font-size:.68rem;color:#9ca3af;padding:0 .2rem}}
+    .tool-info{{font-size:.72rem;color:#9ca3af;margin-top:.2rem;padding:0 .2rem}}
+    .open-btn{{display:inline-block;margin-top:.4rem;margin-right:.3rem;background:#ede9fe;color:#6366f1;border:1px solid #c4b5fd;border-radius:6px;padding:.28rem .75rem;font-size:.78rem;cursor:pointer;text-decoration:none}}
+    .open-btn:hover{{background:#ddd6fe;color:#4338ca}}
+    .dl-btn{{display:inline-block;margin-top:.4rem;margin-right:.3rem;background:#f0fdf4;color:#16a34a;border:1px solid #bbf7d0;border-radius:6px;padding:.28rem .75rem;font-size:.78rem;cursor:pointer;text-decoration:none}}
+    .dl-btn:hover{{background:#dcfce7;color:#15803d}}
+    .user-img{{max-width:220px;max-height:160px;border-radius:8px;display:block;margin-top:.4rem}}
+
+    /* ── Typing ── */
+    .typing-bubble{{background:#f3f4f6;border:1px solid #e5e7eb;border-radius:2px 12px 12px 12px;padding:.6rem .9rem;display:flex;gap:4px;align-items:center}}
+    .dot{{width:6px;height:6px;background:#9ca3af;border-radius:50%;animation:blink 1.2s infinite}}
+    .dot:nth-child(2){{animation-delay:.25s}}.dot:nth-child(3){{animation-delay:.5s}}
+    @keyframes blink{{0%,80%,100%{{opacity:.25}}40%{{opacity:1}}}}
+
+    /* ── Attach bar ── */
+    .attach-bar{{background:#fff;padding:.3rem 1rem;display:flex;align-items:center;gap:.5rem;font-size:.78rem;color:#6b7280;border-top:1px solid #f0f0f0}}
     .attach-bar input[type=file]{{display:none}}
-    .attach-label{{cursor:pointer;background:#21262d;border:1px solid #30363d;border-radius:6px;padding:.25rem .7rem;color:#c9d1d9;font-size:.8rem}}
-    .attach-label:hover{{background:#30363d}}
-    .file-badge{{background:#1f3a5f;color:#79c0ff;border-radius:4px;padding:2px 8px;font-size:.75rem}}.img-preview{{height:40px;border-radius:4px;vertical-align:middle;margin-right:4px}}.user-img{{max-width:220px;max-height:160px;border-radius:8px;display:block;margin-top:.4rem}}
-    .import-info{{background:#1a2f1a;border:1px solid #238636;border-radius:6px;padding:.5rem .8rem;font-size:.8rem;color:#7ee787;margin-top:.4rem}}
-    .error{{background:#3d1a1a;border:1px solid #f85149;color:#f85149}}
-    .typing{{background:#21262d;align-self:flex-start;border-radius:12px;padding:.75rem 1rem;border:1px solid #30363d}}
-    .dot{{display:inline-block;width:7px;height:7px;background:#8b949e;border-radius:50%;animation:blink 1.2s infinite}}
-    .dot:nth-child(2){{animation-delay:.3s}}.dot:nth-child(3){{animation-delay:.6s}}
-    @keyframes blink{{0%,80%,100%{{opacity:.2}}40%{{opacity:1}}}}
-    #input-area{{background:#161b22;border-top:1px solid #30363d;padding:1rem 1.5rem;display:flex;gap:.75rem}}
-    #input{{flex:1;background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:.6rem 1rem;color:#e6edf3;font-size:.95rem;resize:none;outline:none;max-height:120px}}
-    #input:focus{{border-color:#58a6ff}}
-    #send{{background:#238636;color:#fff;border:none;border-radius:8px;padding:.6rem 1.2rem;cursor:pointer;font-size:.95rem;white-space:nowrap}}
-    #send:hover{{background:#2ea043}}
-    #send:disabled{{background:#21262d;color:#8b949e;cursor:not-allowed}}
-    #session-bar{{background:#161b22;padding:.4rem 1.5rem;font-size:.75rem;color:#8b949e;border-bottom:1px solid #30363d;display:flex;gap:1.5rem}}
-    a{{color:#58a6ff;text-decoration:none}} a:hover{{text-decoration:underline}}
+    .attach-label{{cursor:pointer;background:#f9f9fb;border:1px solid #e0e0e0;border-radius:6px;padding:.22rem .65rem;color:#555;font-size:.75rem;transition:all .12s}}
+    .attach-label:hover{{background:#f3f4f6;color:#111;border-color:#d1d5db}}
+    .file-badge{{background:#eff6ff;color:#2563eb;border-radius:4px;padding:1px 7px;font-size:.72rem}}
+    .img-preview{{height:36px;border-radius:4px;vertical-align:middle;margin-right:4px}}
+
+    /* ── Input area ── */
+    #input-area{{padding:.75rem 1rem 1rem;background:#fff;flex-shrink:0}}
+    .input-wrap{{position:relative;background:#fff;border:1px solid #e0e0e0;border-radius:12px;display:flex;align-items:flex-end;transition:border-color .15s;padding:.4rem .4rem .4rem .75rem}}
+    .input-wrap:focus-within{{border-color:#6366f1;box-shadow:0 0 0 3px rgba(99,102,241,.08)}}
+    #input{{flex:1;background:transparent;border:none;outline:none;color:#1a1a1a;font-size:.9rem;resize:none;line-height:1.5;max-height:140px;padding:.35rem 0;font-family:inherit}}
+    #input::placeholder{{color:#9ca3af}}
+    #send{{background:#6366f1;color:#fff;border:none;border-radius:8px;width:36px;height:36px;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:background .15s;align-self:flex-end;margin-bottom:0}}
+    #send:hover{{background:#4f46e5}}
+    #send:disabled{{background:#e5e7eb;color:#9ca3af;cursor:not-allowed}}
+    .input-hint{{font-size:.68rem;color:#9ca3af;text-align:center;margin-top:.35rem}}
+
+    /* ── Config modal ── */
+    .cfg-overlay{{display:none;position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:1000;align-items:center;justify-content:center}}
+    .cfg-overlay.open{{display:flex}}
+    .cfg-modal{{background:#fff;border:1px solid #e5e7eb;border-radius:12px;width:500px;max-width:calc(100vw - 2rem);max-height:calc(100vh - 4rem);overflow-y:auto;display:flex;flex-direction:column;box-shadow:0 20px 60px rgba(0,0,0,.15)}}
+    .cfg-hd{{padding:1rem 1.2rem;border-bottom:1px solid #e5e7eb;display:flex;align-items:center;justify-content:space-between}}
+    .cfg-hd h2{{font-size:.9rem;font-weight:700;color:#1a1a1a;margin:0}}
+    .cfg-x{{background:none;border:none;color:#9ca3af;font-size:1rem;cursor:pointer;padding:.2rem .5rem;border-radius:4px}}
+    .cfg-x:hover{{color:#1a1a1a;background:#f3f4f6}}
+    .cfg-body{{padding:1.1rem 1.2rem;display:flex;flex-direction:column;gap:1rem}}
+    .cfg-sec{{font-size:.65rem;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:#9ca3af;margin-bottom:.45rem;padding-bottom:.25rem;border-bottom:1px solid #f0f0f0}}
+    .cfg-row{{display:flex;flex-direction:column;gap:.2rem;margin-bottom:.5rem}}
+    .cfg-row label{{font-size:.75rem;color:#374151}}
+    .cfg-row input,.cfg-row select{{background:#fff;border:1px solid #e0e0e0;border-radius:6px;padding:.4rem .7rem;color:#1a1a1a;font-size:.82rem;outline:none;width:100%;transition:border-color .15s}}
+    .cfg-row input:focus,.cfg-row select:focus{{border-color:#6366f1;box-shadow:0 0 0 3px rgba(99,102,241,.08)}}
+    .cfg-row.chk{{flex-direction:row;align-items:center;gap:.5rem}}
+    .cfg-row.chk label{{font-size:.82rem;color:#374151;margin:0;cursor:pointer}}
+    .cfg-row.chk input{{width:auto}}
+    .cfg-ft{{padding:.8rem 1.2rem;border-top:1px solid #e5e7eb;display:flex;justify-content:flex-end;gap:.5rem}}
+    .cfg-cancel{{background:#f9f9fb;color:#555;border:1px solid #e0e0e0;border-radius:6px;padding:.4rem .9rem;cursor:pointer;font-size:.82rem}}
+    .cfg-cancel:hover{{background:#f3f4f6;color:#111}}
+    .cfg-save{{background:#6366f1;color:#fff;border:none;border-radius:6px;padding:.4rem 1.1rem;cursor:pointer;font-size:.82rem;font-weight:600}}
+    .cfg-save:hover:not(:disabled){{background:#4f46e5}}
+    .cfg-save:disabled{{opacity:.4;cursor:not-allowed}}
+    .cfg-ok{{background:#f0fdf4;border:1px solid #bbf7d0;color:#16a34a;border-radius:6px;padding:.4rem .8rem;font-size:.78rem;margin:.4rem 1.2rem 0}}
+    .cfg-err{{background:#fef2f2;border:1px solid #fecaca;color:#dc2626;border-radius:6px;padding:.4rem .8rem;font-size:.78rem;margin:.4rem 1.2rem 0}}
+
+    /* ── Setup DB modal ── */
+    .sdb-overlay{{display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:2000;align-items:center;justify-content:center}}
+    .sdb-overlay.open{{display:flex}}
+    .sdb-modal{{background:#111;border-radius:16px;width:520px;max-width:calc(100vw - 2rem);max-height:calc(100vh - 3rem);overflow-y:auto;box-shadow:0 32px 80px rgba(0,0,0,.7);position:relative}}
+    .sdb-close{{position:absolute;top:1rem;right:1rem;background:none;border:none;color:#555;font-size:1.1rem;cursor:pointer;line-height:1;padding:.2rem .4rem;border-radius:4px}}
+    .sdb-close:hover{{color:#ddd;background:#222}}
+    .sdb-head{{padding:1.6rem 1.8rem .2rem}}
+    .sdb-title{{font-size:1.25rem;font-weight:700;color:#fff;margin-bottom:.3rem}}
+    .sdb-sub{{font-size:.82rem;color:#888;line-height:1.4}}
+    .sdb-body{{padding:1.4rem 1.8rem 1.8rem;display:flex;flex-direction:column;gap:1rem}}
+    .sdb-field{{display:flex;flex-direction:column;gap:.4rem}}
+    .sdb-field label{{font-size:.82rem;font-weight:600;color:#ccc;display:flex;align-items:center;gap:.3rem}}
+    .sdb-field input{{background:#1c1c1c;border:1px solid #2a2a2a;border-radius:10px;padding:.75rem 1rem;color:#fff;font-size:.95rem;outline:none;width:100%;transition:border-color .15s}}
+    .sdb-field input:focus{{border-color:#6366f1;background:#1e1e2e}}
+    .sdb-field input::placeholder{{color:#444}}
+    .sdb-actions{{display:flex;gap:.7rem;margin-top:.3rem}}
+    .sdb-btn-primary{{flex:1;background:#6366f1;color:#fff;border:none;border-radius:10px;padding:.75rem 1rem;font-size:.9rem;font-weight:600;cursor:pointer;transition:background .15s}}
+    .sdb-btn-primary:hover:not(:disabled){{background:#4f46e5}}
+    .sdb-btn-primary:disabled{{opacity:.5;cursor:not-allowed}}
+    .sdb-btn-back{{background:#1c1c1c;color:#aaa;border:1px solid #2a2a2a;border-radius:10px;padding:.75rem 1rem;font-size:.9rem;cursor:pointer;transition:all .15s}}
+    .sdb-btn-back:hover{{background:#222;color:#fff}}
+    .sdb-msg{{border-radius:8px;padding:.55rem .9rem;font-size:.8rem;display:none}}
+    .sdb-msg.ok{{display:block;background:#0d2e0d;border:1px solid #1a4a1a;color:#4ade80}}
+    .sdb-msg.err{{display:block;background:#2e0d0d;border:1px solid #4a1a1a;color:#f87171}}
+    .sdb-step{{display:none;flex-direction:column;gap:1rem}}
+    .sdb-step.active{{display:flex}}
+    .sdb-divider{{height:1px;background:#1c1c1c;margin:.2rem 0}}
+
+    a{{color:#6366f1;text-decoration:none}} a:hover{{text-decoration:underline}}
+    select option{{background:#fff}}
   </style>
 </head>
 <body>
-  <header>
-    <span style="font-size:1.5rem">🤖</span>
-    <h1>Odoo AI Chat</h1>
-    <span class="badge">DeepSeek + Odoo {cfg.odoo_db}</span>
-  </header>
-  <div id="session-bar">
-    <span id="session-label">Session: new</span>
-    <a href="#" onclick="newSession()">New session</a>
-    <a href="/health" target="_blank">Health</a>
-    <a href="/tools" target="_blank">Tools</a>
-    <a href="/mcp" target="_blank">MCP Info</a>
-  </div>
-  <div id="messages">
-    <div class="msg assistant">👋 Hello! I'm your Odoo AI assistant connected to <strong>{cfg.odoo_db}</strong>.<br>Ask me anything — I can search, create, update records and answer questions about your data.</div>
-  </div>
-  <div class="attach-bar">
-    <label class="attach-label" for="fileInput">📎 Attach File / Image</label>
-    <input type="file" id="fileInput" accept=".csv,.xlsx,.xls,image/*" onchange="attachFile(this)">
-    <span id="fileBadge"></span>
-  </div>
-  <div id="input-area">
-    <textarea id="input" rows="1" placeholder="Ask anything, or attach a CSV/Excel file to import…"></textarea>
-    <button id="send" onclick="sendMessage()">Send</button>
+
+  <!-- ── Sidebar ─────────────────────────────────────────────────────── -->
+  <aside id="sidebar">
+    <div class="sb-brand">
+      <div class="sb-logo">🤖</div>
+      <div>
+        <div class="sb-brand-name">CF AI</div>
+        <div class="sb-brand-sub">{cfg.odoo_db}</div>
+      </div>
+    </div>
+
+    <button class="sb-new" onclick="newSession()">
+      <span>＋</span> New Chat <kbd>⌘N</kbd>
+    </button>
+
+    <div class="sb-section">Recent</div>
+    <div id="sb-history"></div>
+
+    <div class="sb-bottom">
+      <a class="sb-link" href="/tools" target="_blank">🔧 Tools</a>
+      <a class="sb-link" href="/health" target="_blank">💚 Health</a>
+      {'<button class="sb-link" onclick="openConfig()">⚙ Settings</button>' if is_admin else ''}
+      <div class="sb-avatar">
+        <div class="sb-av-circle">{initials}</div>
+        <div class="sb-av-name">{username}</div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ── Main ────────────────────────────────────────────────────────── -->
+  <div id="main">
+    <div id="topbar">
+      <button class="tb-ham" onclick="toggleSidebar()" title="Toggle sidebar">☰</button>
+      <span id="tb-title">New Chat</span>
+      <span class="tb-badge" id="tb-msgcount" style="display:none">0 msgs</span>
+      <a class="tb-link" href="/mcp" target="_blank">MCP</a>
+      <button class="tb-setup" onclick="openSetupDB()">⚙ Setup DB</button>
+      <button class="tb-new" onclick="newSession()">＋ New</button>
+    </div>
+
+    <div id="messages">
+      <div id="welcome">
+        <div class="wlc-icon">🤖</div>
+        <h2>What can I help with?</h2>
+        <p>Ask anything about your Odoo data — search records, run reports, or operate Odoo using natural language.</p>
+        <div class="wlc-chips">
+          <button class="wlc-chip" onclick="useChip('How many sale orders are in draft state?')">📊 Sale orders in draft</button>
+          <button class="wlc-chip" onclick="useChip('Show me the top 10 customers by name')">👥 Top 10 customers</button>
+          <button class="wlc-chip" onclick="useChip('List all open GitHub issues')">🐙 Open GitHub issues</button>
+          <button class="wlc-chip" onclick="useChip('Total sales grouped by customer')">💰 Sales by customer</button>
+          <button class="wlc-chip" onclick="useChip('Show all products with stock below 5')">📦 Low stock products</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="attach-bar">
+      <label class="attach-label" for="fileInput">📎 Attach</label>
+      <input type="file" id="fileInput" accept=".csv,.xlsx,.xls,image/*" onchange="attachFile(this)">
+      <span id="fileBadge"></span>
+    </div>
+
+    <div id="input-area">
+      <div class="input-wrap">
+        <textarea id="input" rows="1" placeholder="Ask anything about your Odoo data…"></textarea>
+        <button id="send" onclick="sendMessage()" title="Send (Enter)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="22" y1="2" x2="11" y2="13"></line>
+            <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+          </svg>
+        </button>
+      </div>
+      <div class="input-hint">Enter to send · Shift+Enter for new line</div>
+    </div>
   </div>
 
 <script>
-  let sessionId   = null;
-  let attachedFile  = null;  // {{name, headers, rows, total}}
-  let attachedImage = null;  // {{name, mime, b64, dataUrl}}
+  let sessionId    = null;
+  let sessionList  = [];   // {{id, title, msgCount}}
+  let attachedFile  = null;
+  let attachedImage = null;
 
   // ── File attach ────────────────────────────────────────────────────────────
   async function attachFile(input) {{
@@ -472,7 +932,72 @@ def chat_ui():
     }});
   }}
 
+  // ── Sidebar history ────────────────────────────────────────────────────────
+  function addToHistory(id, title, msgCount) {{
+    const existing = sessionList.findIndex(s => s.id === id);
+    if (existing >= 0) {{
+      sessionList[existing].title    = title;
+      sessionList[existing].msgCount = msgCount;
+    }} else {{
+      sessionList.unshift({{id, title, msgCount}});
+    }}
+    renderHistory();
+    setActiveHistoryItem(id);
+  }}
+
+  function renderHistory() {{
+    const el = document.getElementById('sb-history');
+    el.innerHTML = '';
+    sessionList.forEach(s => {{
+      const item = document.createElement('div');
+      item.className = 'sb-item' + (s.id === sessionId ? ' active' : '');
+      item.dataset.id = s.id;
+      item.innerHTML = '<span class="sb-item-icon">💬</span>'
+        + '<span class="sb-item-name">' + escHtml(s.title || s.id) + '</span>';
+      item.onclick = () => switchSession(s.id);
+      el.appendChild(item);
+    }});
+  }}
+
+  function setActiveHistoryItem(id) {{
+    document.querySelectorAll('.sb-item').forEach(el => {{
+      el.classList.toggle('active', el.dataset.id === String(id));
+    }});
+  }}
+
+  function switchSession(id) {{
+    const s = sessionList.find(x => x.id === id);
+    if (!s) return;
+    sessionId = id;
+    document.getElementById('tb-title').textContent = s.title || id;
+    updateMsgCount(s.msgCount || 0);
+    setActiveHistoryItem(id);
+    // Cannot reload old messages (server doesn't expose session history yet)
+    // Just navigate the sidebar state — messages div reflects current convo
+  }}
+
+  function escHtml(t) {{
+    return t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  }}
+
+  function toggleSidebar() {{
+    document.getElementById('sidebar').classList.toggle('collapsed');
+  }}
+
+  function updateMsgCount(n) {{
+    const el = document.getElementById('tb-msgcount');
+    el.textContent = n + ' msg' + (n !== 1 ? 's' : '');
+    el.style.display = n ? '' : 'none';
+  }}
+
+  function useChip(text) {{
+    document.getElementById('input').value = text;
+    sendMessage();
+  }}
+
   // ── Send message ───────────────────────────────────────────────────────────
+  let msgCount = 0;
+
   async function sendMessage() {{
     const input = document.getElementById('input');
     const msg   = input.value.trim();
@@ -481,31 +1006,31 @@ def chat_ui():
     input.value = '';
     input.style.height = 'auto';
 
+    // Hide welcome on first message
+    const welcome = document.getElementById('welcome');
+    if (welcome) welcome.remove();
+
     let userDisplay  = msg;
     let userImageUrl = null;
     let payload      = {{message: msg, session_id: sessionId}};
 
     if (attachedImage) {{
-      const img    = attachedImage;
-      userDisplay  = msg;
-      userImageUrl = img.dataUrl;
-      payload.image_b64  = img.b64;
-      payload.image_mime = img.mime;
+      userImageUrl = attachedImage.dataUrl;
+      payload.image_b64  = attachedImage.b64;
+      payload.image_mime = attachedImage.mime;
       clearFile();
     }} else if (attachedFile) {{
       const fc = attachedFile;
-      userDisplay = msg + '\\n📄 ' + fc.filename + ' (' + fc.total + ' rows)';
-      // Build markdown table context (max 200 rows)
-      const headerLine = '| ' + fc.headers.join(' | ') + ' |';
-      const sepLine    = '|' + fc.headers.map(() => '---').join('|') + '|';
-      const dataLines  = fc.rows.slice(0, 200).map(r => '| ' + r.join(' | ') + ' |');
-      const table      = [headerLine, sepLine, ...dataLines].join('\\n');
-      payload.message  = msg + '\\n\\n[Attached: **' + fc.filename + '** — ' + fc.total + ' rows]\\n\\n' + table
-        + (fc.total > 200 ? '\\n*(... ' + (fc.total-200) + ' more rows)*' : '')
-        + '\\n\\nPlease process this file according to my request above.';
+      userDisplay = msg + '\\n📄 ' + fc.filename + ' (' + fc.total + ' rows, ' + fc.headers.length + ' cols)';
+      payload.message = msg + '\\n\\n'
+        + '[Excel file attached: **' + fc.filename + '**]\\n'
+        + 'Rows: ' + fc.total + ' | Columns (' + fc.headers.length + '): ' + fc.headers.join(', ') + '\\n'
+        + 'file_id: ' + fc.file_id + '\\n\\n'
+        + 'Use the excel_query tool with file_id="' + fc.file_id + '" to read and analyse this file.';
       clearFile();
     }}
 
+    msgCount++;
     appendMessage('user', userDisplay, '', [], [], userImageUrl);
     const typing = appendTyping();
     document.getElementById('send').disabled = true;
@@ -523,13 +1048,18 @@ def chat_ui():
         appendMessage('error', '⚠️ ' + data.error, '', [], []);
       }} else {{
         sessionId = data.session_id;
-        document.getElementById('session-label').textContent = 'Session: ' + sessionId;
+        msgCount++;
+        const title     = msg.slice(0, 40) + (msg.length > 40 ? '…' : '');
         const content   = data.content  || '';
         const openLinks = data.open_records || [];
         const exports   = data.exports  || [];
         const toolsUsed = (data.tool_calls_made || []).map(t => t.tool).join(', ');
         const extra     = toolsUsed ? '🔧 ' + toolsUsed : '';
         appendMessage('assistant', content, extra, openLinks, exports);
+
+        document.getElementById('tb-title').textContent = title;
+        updateMsgCount(msgCount);
+        addToHistory(sessionId, title, msgCount);
       }}
     }} catch(e) {{
       typing.remove();
@@ -540,38 +1070,71 @@ def chat_ui():
     input.focus();
   }}
 
+  // ── Strip raw tool-call text DeepSeek occasionally emits ─────────────────
+  function stripToolCalls(text) {{
+    if (!text) return '';
+    text = text.replace(/<function=\w+>[\s\S]*?<\/function>/g, '');
+    text = text.replace(/```(?:python|tool_call)[^`]*```/gs, '');
+    text = text.replace(/```(?:json)?[^`]*```/gs, '');
+    return text.trim();
+  }}
+
+  // ── Simple markdown renderer ───────────────────────────────────────────────
+  function renderMarkdown(text) {{
+    if (!text) return '';
+    return text
+      .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+      .replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>')
+      .replace(/\*(.+?)\*/g,'<em>$1</em>')
+      .replace(/`([^`]+)`/g,'<code>$1</code>')
+      .replace(/\\n/g,'<br>');
+  }}
+
   // ── Render message ─────────────────────────────────────────────────────────
   function appendMessage(role, text, extra, openLinks, exports, imageUrl) {{
-    const div = document.createElement('div');
-    div.className = 'msg ' + (role === 'user' ? 'user' : role === 'error' ? 'error' : 'assistant');
+    const row = document.createElement('div');
+    row.className = 'msg-row ' + (role === 'user' ? 'user' : role === 'error' ? 'error' : 'assistant');
 
-    text.split('\\n').forEach((line, i) => {{
-      if (i > 0) div.appendChild(document.createElement('br'));
-      div.appendChild(document.createTextNode(line));
-    }});
+    const av = document.createElement('div');
+    av.className = 'msg-av ' + (role === 'user' ? 'user-av' : 'ai-av');
+    av.textContent = role === 'user' ? '{initials}' : '🤖';
+
+    const body   = document.createElement('div');
+    body.className = 'msg-body';
+
+    const bubble = document.createElement('div');
+    bubble.className = 'msg-bubble';
+
+    if (role === 'assistant') {{
+      bubble.innerHTML = renderMarkdown(stripToolCalls(text || ''));
+    }} else if (role === 'error') {{
+      bubble.innerHTML = renderMarkdown(text || '');
+    }} else {{
+      (text || '').split('\\n').forEach((line, i) => {{
+        if (i > 0) bubble.appendChild(document.createElement('br'));
+        bubble.appendChild(document.createTextNode(line));
+      }});
+    }}
 
     if (imageUrl) {{
       const img = document.createElement('img');
       img.className = 'user-img';
       img.src = imageUrl;
-      div.appendChild(img);
+      bubble.appendChild(img);
     }}
 
-    // 🔗 Open in Odoo buttons
     (openLinks || []).forEach(link => {{
-      div.appendChild(document.createElement('br'));
       const btn = document.createElement('a');
       btn.className = 'open-btn';
       btn.href      = link.url;
       btn.target    = '_blank';
       btn.rel       = 'noopener noreferrer';
       btn.textContent = '🔗 ' + (link.label || 'Open in Odoo');
-      div.appendChild(btn);
+      bubble.appendChild(document.createElement('br'));
+      bubble.appendChild(btn);
     }});
 
-    // ⬇️ Download export buttons
     (exports || []).forEach(exp => {{
-      div.appendChild(document.createElement('br'));
       const btn = document.createElement('a');
       btn.className = 'dl-btn';
       btn.textContent = '⬇️ Download ' + exp.filename + ' (' + exp.record_count + ' rows)';
@@ -579,36 +1142,69 @@ def chat_ui():
         ? 'vnd.openxmlformats-officedocument.spreadsheetml.sheet'
         : 'octet-stream') + ';base64,' + exp.content_b64;
       btn.download = exp.filename;
-      div.appendChild(btn);
+      bubble.appendChild(document.createElement('br'));
+      bubble.appendChild(btn);
     }});
+
+    body.appendChild(bubble);
 
     if (extra) {{
       const info = document.createElement('div');
       info.className = 'tool-info';
       info.textContent = extra;
-      div.appendChild(info);
+      body.appendChild(info);
     }}
 
-    document.getElementById('messages').appendChild(div);
-    div.scrollIntoView({{behavior: 'smooth'}});
-    return div;
+    row.appendChild(av);
+    row.appendChild(body);
+
+    document.getElementById('messages').appendChild(row);
+    row.scrollIntoView({{behavior: 'smooth'}});
+    return row;
   }}
 
   function appendTyping() {{
-    const div = document.createElement('div');
-    div.className = 'typing';
-    div.innerHTML = '<span class="dot"></span><span class="dot"></span><span class="dot"></span>';
-    document.getElementById('messages').appendChild(div);
-    div.scrollIntoView({{behavior: 'smooth'}});
-    return div;
+    const row = document.createElement('div');
+    row.className = 'msg-row assistant';
+    const av = document.createElement('div');
+    av.className = 'msg-av ai-av';
+    av.textContent = '🤖';
+    const body = document.createElement('div');
+    body.className = 'msg-body';
+    const bubble = document.createElement('div');
+    bubble.className = 'typing-bubble';
+    bubble.innerHTML = '<span class="dot"></span><span class="dot"></span><span class="dot"></span>';
+    body.appendChild(bubble);
+    row.appendChild(av);
+    row.appendChild(body);
+    document.getElementById('messages').appendChild(row);
+    row.scrollIntoView({{behavior: 'smooth'}});
+    return row;
   }}
 
   function newSession() {{
     sessionId = null;
+    msgCount  = 0;
     clearFile();
-    document.getElementById('session-label').textContent = 'Session: new';
-    document.getElementById('messages').innerHTML =
-      '<div class="msg assistant">👋 New session started. How can I help?</div>';
+    document.getElementById('tb-title').textContent = 'New Chat';
+    updateMsgCount(0);
+    setActiveHistoryItem(null);
+    const msgs = document.getElementById('messages');
+    msgs.innerHTML = '';
+    const welcome = document.createElement('div');
+    welcome.id = 'welcome';
+    welcome.innerHTML = `
+      <div class="wlc-icon">🤖</div>
+      <h2>What can I help with?</h2>
+      <p>Ask anything about your Odoo data — search records, run reports, or operate Odoo using natural language.</p>
+      <div class="wlc-chips">
+        <button class="wlc-chip" onclick="useChip('How many sale orders are in draft state?')">📊 Sale orders in draft</button>
+        <button class="wlc-chip" onclick="useChip('Show me the top 10 customers by name')">👥 Top 10 customers</button>
+        <button class="wlc-chip" onclick="useChip('List all open GitHub issues')">🐙 Open GitHub issues</button>
+        <button class="wlc-chip" onclick="useChip('Total sales grouped by customer')">💰 Sales by customer</button>
+        <button class="wlc-chip" onclick="useChip('Show all products with stock below 5')">📦 Low stock products</button>
+      </div>`;
+    msgs.appendChild(welcome);
   }}
 
   document.getElementById('input').addEventListener('keydown', e => {{
@@ -616,9 +1212,281 @@ def chat_ui():
   }});
   document.getElementById('input').addEventListener('input', function() {{
     this.style.height = 'auto';
-    this.style.height = Math.min(this.scrollHeight, 120) + 'px';
+    this.style.height = Math.min(this.scrollHeight, 140) + 'px';
   }});
+
+  // ── Config modal ───────────────────────────────────────────────────────────
+  function openConfig() {{
+    document.getElementById('cfgOverlay').classList.add('open');
+    document.getElementById('cfgMsg').innerHTML = '';
+    fetch('/admin/config')
+      .then(r => r.json())
+      .then(d => {{
+        document.getElementById('cOdooUrl').value    = d.ODOO_URL          || '';
+        document.getElementById('cOdooDb').value     = d.ODOO_DB           || '';
+        document.getElementById('cOdooUser').value   = d.ODOO_USER         || '';
+        document.getElementById('cOdooPass').value   = d.ODOO_PASSWORD     || '';
+        document.getElementById('cDsKey').value      = d.DEEPSEEK_API_KEY  || '';
+        document.getElementById('cDsModel').value    = d.DEEPSEEK_MODEL    || 'deepseek-chat';
+        document.getElementById('cDsBase').value     = d.DEEPSEEK_API_BASE || '';
+        document.getElementById('cMaxIter').value    = d.MAX_ITERATIONS    || '15';
+        document.getElementById('cMutations').checked = d.ALLOW_MUTATIONS === 'true';
+        document.getElementById('cGhToken').value    = d.GITHUB_TOKEN      || '';
+        document.getElementById('cGitName').value    = d.GIT_USER_NAME     || '';
+        document.getElementById('cGitEmail').value   = d.GIT_USER_EMAIL    || '';
+      }})
+      .catch(e => showCfgMsg('err', 'Failed to load config: ' + e.message));
+  }}
+
+  function closeConfig() {{
+    document.getElementById('cfgOverlay').classList.remove('open');
+  }}
+
+  async function saveConfig() {{
+    const btn = document.getElementById('cfgSaveBtn');
+    btn.disabled = true; btn.textContent = 'Saving…';
+    const payload = {{
+      ODOO_URL:          document.getElementById('cOdooUrl').value.trim(),
+      ODOO_DB:           document.getElementById('cOdooDb').value.trim(),
+      ODOO_USER:         document.getElementById('cOdooUser').value.trim(),
+      ODOO_PASSWORD:     document.getElementById('cOdooPass').value,
+      DEEPSEEK_API_KEY:  document.getElementById('cDsKey').value,
+      DEEPSEEK_MODEL:    document.getElementById('cDsModel').value,
+      DEEPSEEK_API_BASE: document.getElementById('cDsBase').value.trim(),
+      MAX_ITERATIONS:    document.getElementById('cMaxIter').value,
+      ALLOW_MUTATIONS:   document.getElementById('cMutations').checked ? 'true' : 'false',
+      GITHUB_TOKEN:      document.getElementById('cGhToken').value,
+      GIT_USER_NAME:     document.getElementById('cGitName').value.trim(),
+      GIT_USER_EMAIL:    document.getElementById('cGitEmail').value.trim(),
+    }};
+    try {{
+      const res  = await fetch('/admin/config/save', {{
+        method:  'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body:    JSON.stringify(payload),
+      }});
+      const data = await res.json();
+      if (data.error) showCfgMsg('err', '⚠ ' + data.error);
+      else            showCfgMsg('ok',  '✓ Saved and applied — no restart needed.');
+    }} catch(e) {{
+      showCfgMsg('err', '⚠ Network error: ' + e.message);
+    }} finally {{
+      btn.disabled = false; btn.textContent = 'Save & Apply';
+    }}
+  }}
+
+  function showCfgMsg(type, text) {{
+    const el = document.getElementById('cfgMsg');
+    el.innerHTML = '<div class="cfg-' + type + '">' + text + '</div>';
+    if (type === 'ok') setTimeout(() => {{ el.innerHTML = ''; }}, 4000);
+  }}
+
+  document.addEventListener('keydown', e => {{ if (e.key === 'Escape') {{ closeConfig(); closeSetupDB(); }} }});
+
+  // ── Setup DB Modal ─────────────────────────────────────────────────────────
+  function openSetupDB() {{
+    document.getElementById('setupOverlay').classList.add('open');
+    setMsgSDB('setupMsg1', '', '');
+    setMsgSDB('setupMsg2', '', '');
+    showSetupStep(1);
+  }}
+
+  function closeSetupDB() {{
+    document.getElementById('setupOverlay').classList.remove('open');
+  }}
+
+  function showSetupStep(n) {{
+    document.getElementById('setupStep1').classList.toggle('active', n === 1);
+    document.getElementById('setupStep2').classList.toggle('active', n === 2);
+  }}
+
+  function setMsgSDB(id, type, text) {{
+    const el = document.getElementById(id);
+    el.className = 'sdb-msg' + (type ? ' ' + type : '');
+    el.textContent = text;
+  }}
+
+  async function testSetupConnection() {{
+    const url = document.getElementById('sUrl').value.trim().replace(/\/+$/, '');
+    const db  = document.getElementById('sDb').value.trim();
+    const btn = document.getElementById('setupTestBtn');
+    setMsgSDB('setupMsg1', '', '');
+    if (!url || !db) {{ setMsgSDB('setupMsg1', 'err', 'Both fields are required.'); return; }}
+    btn.disabled = true; btn.textContent = 'Testing…';
+    try {{
+      const res  = await fetch('/connect/test', {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{url, db}})
+      }});
+      const data = await res.json();
+      if (data.ok) {{
+        document.getElementById('sLoginUrl').value = url;
+        document.getElementById('sLoginDb').value  = db;
+        document.getElementById('setupStep2Sub').textContent =
+          'Connected to ' + data.db + (data.server_version ? ' (v' + data.server_version + ')' : '') + '. Enter your credentials.';
+        document.getElementById('sEmail').value    = '';
+        document.getElementById('sPassword').value = '';
+        setMsgSDB('setupMsg2', '', '');
+        showSetupStep(2);
+        setTimeout(() => document.getElementById('sEmail').focus(), 80);
+      }} else {{
+        setMsgSDB('setupMsg1', 'err', '⚠ ' + (data.error || 'Connection failed'));
+      }}
+    }} catch(e) {{
+      setMsgSDB('setupMsg1', 'err', '⚠ Network error: ' + e.message);
+    }} finally {{
+      btn.disabled = false; btn.textContent = 'Test Connection →';
+    }}
+  }}
+
+  async function submitSetupLogin() {{
+    const url      = document.getElementById('sLoginUrl').value;
+    const db       = document.getElementById('sLoginDb').value;
+    const email    = document.getElementById('sEmail').value.trim();
+    const password = document.getElementById('sPassword').value;
+    const btn      = document.getElementById('setupLoginBtn');
+    setMsgSDB('setupMsg2', '', '');
+    if (!email || !password) {{ setMsgSDB('setupMsg2', 'err', 'Enter your email and password.'); return; }}
+    btn.disabled = true; btn.textContent = 'Signing in…';
+    try {{
+      const res  = await fetch('/connect/login', {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{url, db, email, password}})
+      }});
+      const data = await res.json();
+      if (data.ok) {{
+        setMsgSDB('setupMsg2', 'ok', '✓ Signed in — refreshing…');
+        setTimeout(() => window.location.reload(), 700);
+      }} else {{
+        setMsgSDB('setupMsg2', 'err', '⚠ ' + (data.error || 'Login failed'));
+        btn.disabled = false; btn.textContent = 'Sign In';
+      }}
+    }} catch(e) {{
+      setMsgSDB('setupMsg2', 'err', '⚠ Network error: ' + e.message);
+      btn.disabled = false; btn.textContent = 'Sign In';
+    }}
+  }}
 </script>
+
+<!-- ── Config Modal ─────────────────────────────────────────────────────── -->
+<div class="cfg-overlay" id="cfgOverlay" onclick="if(event.target===this)closeConfig()">
+  <div class="cfg-modal">
+    <div class="cfg-hd">
+      <h2>⚙ Server Configuration</h2>
+      <button class="cfg-x" onclick="closeConfig()">✕</button>
+    </div>
+    <div id="cfgMsg"></div>
+    <div class="cfg-body">
+
+      <div>
+        <div class="cfg-sec">🗄 Odoo Connection</div>
+        <div class="cfg-row"><label>URL</label>
+          <input id="cOdooUrl" type="url" placeholder="https://myodoo.example.com"/></div>
+        <div class="cfg-row"><label>Database</label>
+          <input id="cOdooDb" type="text" placeholder="mydb"/></div>
+        <div class="cfg-row"><label>Username</label>
+          <input id="cOdooUser" type="text" placeholder="admin" autocomplete="username"/></div>
+        <div class="cfg-row"><label>Password</label>
+          <input id="cOdooPass" type="password" placeholder="leave *** to keep current" autocomplete="current-password"/></div>
+      </div>
+
+      <div style="display:none">
+        <div class="cfg-sec">🤖 AI / DeepSeek</div>
+        <div class="cfg-row"><label>API Key</label>
+          <input id="cDsKey" type="password" placeholder="sk-… (leave *** to keep current)" autocomplete="off"/></div>
+        <div class="cfg-row"><label>Model</label>
+          <select id="cDsModel">
+            <option value="deepseek-chat">deepseek-chat</option>
+            <option value="deepseek-reasoner">deepseek-reasoner</option>
+            <option value="gpt-4o">gpt-4o</option>
+            <option value="gpt-4-turbo">gpt-4-turbo</option>
+          </select>
+        </div>
+        <div class="cfg-row"><label>API Base URL</label>
+          <input id="cDsBase" type="url" placeholder="https://api.deepseek.com"/></div>
+        <div class="cfg-row"><label>Max Iterations</label>
+          <input id="cMaxIter" type="number" min="1" max="50" placeholder="15"/></div>
+        <div class="cfg-row chk">
+          <input id="cMutations" type="checkbox"/>
+          <label for="cMutations">Allow Write / Create / Delete (mutations)</label>
+        </div>
+      </div>
+
+      <div style="display:none">
+        <div class="cfg-sec">🐙 GitHub / Git</div>
+        <div class="cfg-row"><label>GitHub Token</label>
+          <input id="cGhToken" type="password" placeholder="ghp_… (leave *** to keep current)" autocomplete="off"/></div>
+        <div class="cfg-row"><label>Git User Name</label>
+          <input id="cGitName" type="text" placeholder="RishabhRajHRMS"/></div>
+        <div class="cfg-row"><label>Git Email</label>
+          <input id="cGitEmail" type="email" placeholder="you@example.com"/></div>
+      </div>
+
+    </div>
+    <div class="cfg-ft">
+      <button class="cfg-cancel" onclick="closeConfig()">Cancel</button>
+      <button class="cfg-save" id="cfgSaveBtn" onclick="saveConfig()">Save &amp; Apply</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── Setup DB Modal ───────────────────────────────────────────────────── -->
+<div class="sdb-overlay" id="setupOverlay" onclick="if(event.target===this)closeSetupDB()">
+  <div class="sdb-modal">
+    <button class="sdb-close" onclick="closeSetupDB()">✕</button>
+
+    <!-- Step 1: URL + DB -->
+    <div class="sdb-step active" id="setupStep1">
+      <div class="sdb-head">
+        <div class="sdb-title">Connect to Odoo</div>
+        <div class="sdb-sub">Enter your Odoo server URL and database name to get started.</div>
+      </div>
+      <div class="sdb-body">
+        <div id="setupMsg1" class="sdb-msg"></div>
+        <div class="sdb-field">
+          <label>Odoo URL <span style="color:#555;font-weight:400">*</span></label>
+          <input id="sUrl" type="url" placeholder="https://your-odoo-instance.com" value="{cfg.odoo_url}" autocomplete="off"/>
+        </div>
+        <div class="sdb-field">
+          <label>Odoo Database Name <span style="color:#555;font-weight:400">*</span></label>
+          <input id="sDb" type="text" placeholder="your_database_name" value="{cfg.odoo_db}" autocomplete="off"/>
+        </div>
+        <div class="sdb-actions">
+          <button class="sdb-btn-primary" id="setupTestBtn" onclick="testSetupConnection()">Test Connection →</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Step 2: Credentials -->
+    <div class="sdb-step" id="setupStep2">
+      <div class="sdb-head">
+        <div class="sdb-title">Sign In</div>
+        <div class="sdb-sub" id="setupStep2Sub">Enter your Odoo credentials to connect.</div>
+      </div>
+      <div class="sdb-body">
+        <input type="hidden" id="sLoginUrl"/>
+        <input type="hidden" id="sLoginDb"/>
+        <div id="setupMsg2" class="sdb-msg"></div>
+        <div class="sdb-field">
+          <label>Odoo Username <span style="color:#555;font-weight:400">*</span></label>
+          <input id="sEmail" type="email" placeholder="admin@example.com" autocomplete="username"/>
+        </div>
+        <div class="sdb-field">
+          <label>Odoo Password <span style="color:#555;font-weight:400">*</span></label>
+          <input id="sPassword" type="password" placeholder="Enter password" autocomplete="current-password"/>
+        </div>
+        <div class="sdb-actions">
+          <button class="sdb-btn-back" onclick="showSetupStep(1)">← Back</button>
+          <button class="sdb-btn-primary" id="setupLoginBtn" onclick="submitSetupLogin()">Sign In</button>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</div>
+
 </body>
 </html>"""
     return Response(html, content_type="text/html")
@@ -646,6 +1514,7 @@ def chat():
     """
     body    = request.get_json(silent=True) or {}
     message = (body.get("message") or "").strip()
+    print(">>>>>>>>>>>>>>>>>>>>>>>>>", message)
     if not message:
         return jsonify({"error": "message is required"}), 400
 
@@ -709,10 +1578,14 @@ def chat_session():
     history.append({"role": "user", "content": user_content})
 
     try:
-        agent  = make_agent()
+        agent, task_type, agent_label = route_agent(message, get_odoo())
         result = agent.chat(history)
+        result['task_type']  = task_type
+        result['agent_used'] = agent_label
     except Exception as e:
         _log.exception("Chat session error")
+        if history and history[-1].get("role") == "user":
+            history.pop()
         return jsonify({"error": str(e)}), 500
 
     history.append({"role": "assistant", "content": result["content"]})
@@ -729,7 +1602,7 @@ def chat_session():
     # Top-level export downloads
     exports = [
         tc["result"] for tc in tool_calls
-        if tc.get("tool") == "export_to_csv"
+        if tc.get("tool") in ("export_to_csv", "create_excel_file")
         and isinstance(tc.get("result"), dict) and tc["result"].get("content_b64")
     ]
 
@@ -737,7 +1610,10 @@ def chat_session():
     result["history_length"] = len(history)
     result["open_records"]   = open_records
     result["exports"]        = exports
-    return jsonify(result)
+
+    import json as _json
+    resp_body = _json.dumps(result, default=str, ensure_ascii=False)
+    return Response(resp_body, content_type="application/json; charset=utf-8")
 
 
 @app.delete("/chat/session/<session_id>")
@@ -793,13 +1669,20 @@ def file_parse():
         if not all_rows:
             return jsonify({"error": "File is empty"}), 400
 
-        headers = all_rows[0]
-        rows    = all_rows[1:]
+        headers   = all_rows[0]
+        rows      = all_rows[1:]
+        file_name = body.get("file_name", "file")
+
+        import uuid as _uuid
+        file_id = _uuid.uuid4().hex[:12]
+        store_excel(file_id, file_name, headers, rows, len(rows))
+
         return jsonify({
+            "file_id":  file_id,
             "headers":  headers,
-            "rows":     rows[:500],
+            "rows":     rows[:5],
             "total":    len(rows),
-            "filename": body.get("file_name", "file"),
+            "filename": file_name,
         })
     except Exception as e:
         _log.exception("File parse error")

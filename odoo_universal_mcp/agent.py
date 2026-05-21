@@ -57,7 +57,7 @@ class DeepSeekAgent:
     def __init__(self, api_key: str, api_base: str, model: str,
                  temperature: float, max_tokens: int, max_iterations: int,
                  client, allow_mutations: bool, blocked_models: list,
-                 system_prompt: str):
+                 system_prompt: str, use_tools: bool = True):
         self.api_key        = api_key
         self.api_base       = api_base.rstrip("/")
         self.model          = model
@@ -68,6 +68,7 @@ class DeepSeekAgent:
         self.allow_mutations = allow_mutations
         self.blocked_models = blocked_models
         self.system_prompt  = system_prompt
+        self.use_tools      = use_tools
 
     def chat(self, messages: list) -> dict:
         """
@@ -173,11 +174,12 @@ class DeepSeekAgent:
         payload = {
             "model":       self.model,
             "messages":    messages,
-            "tools":       TOOL_DEFINITIONS,
-            "tool_choice": "auto",
             "temperature": self.temperature,
             "max_tokens":  self.max_tokens,
         }
+        if self.use_tools:
+            payload["tools"]       = TOOL_DEFINITIONS
+            payload["tool_choice"] = "auto"
         try:
             # (connect_timeout, read_timeout) — global session keeps SSL alive
             resp = _get_session().post(

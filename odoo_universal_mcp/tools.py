@@ -423,6 +423,48 @@ TOOL_DEFINITIONS = [
         "res_id":        _i("ID of the source record"),
         "phone":         _s("Phone/mobile number to send to (overrides record phone)")},
        ["res_model", "res_id"]),
+
+    _f("excel_query",
+       "Query, filter, or aggregate data from an uploaded Excel/CSV file stored server-side. "
+       "Always call this first after a file is uploaded to read its contents.",
+       {"file_id":       _s("File ID returned by the file upload (required)"),
+        "limit":         _i("Max rows to return (default 200)"),
+        "offset":        _i("Row offset for pagination (default 0)"),
+        "filter_col":    _s("Column name to filter on"),
+        "filter_val":    _s("Value to filter for in filter_col"),
+        "aggregate_col": _s("Column to aggregate (returns single number)"),
+        "aggregate_func":_s("Aggregation: sum, avg, max, min, count (default: sum)")},
+       ["file_id"]),
+
+    _f("pay_invoice",
+       "Find an invoice by name and create+post+reconcile a payment in one step. "
+       "Use this whenever the user says 'pay invoice', 'register payment', or 'mark as paid'.",
+       {"invoice_name": _s("Invoice number e.g. INV/2026/00123 or BILL/2026/00456"),
+        "journal_type": _s("Journal type: bank (default) or cash")},
+       ["invoice_name"]),
+
+    _f("reconcile_bank_statement",
+       "Read all rows from an uploaded bank statement Excel file and reconcile each row "
+       "against matching open invoices/bills in Odoo by amount.",
+       {"file_id":      _s("File ID from the uploaded bank statement"),
+        "amount_col":   _s("Column name containing the payment amount"),
+        "date_col":     _s("Column name containing the payment date (optional)"),
+        "desc_col":     _s("Column name containing description/reference (optional)"),
+        "journal_type": _s("Journal type: bank (default) or cash")},
+       ["file_id", "amount_col"]),
+
+    _f("create_excel_file",
+       "Create a downloadable Excel (.xlsx) file from provided headers and rows.",
+       {"headers":  {"type": "array", "items": {"type": "string"}, "description": "Column headers"},
+        "rows":     {"type": "array", "items": {"type": "array"}, "description": "List of data rows"},
+        "filename": _s("Output filename without extension (default: export)")},
+       ["headers", "rows"]),
+
+    _f("rag_search",
+       "Search the internal knowledge base for company policies, SOPs, product manuals, "
+       "HR procedures, or any internal document. Use for company-specific questions only.",
+       {"query": _s("Search query"), "k": _i("Number of results (default 5)")},
+       ["query"]),
 ]
 
 
@@ -499,6 +541,12 @@ def _dispatch(name, args, client, allow_mutations, blocked):
     if name == "git_push":          return _git_push(args)
     if name == "git_create_branch": return _git_create_branch(args)
     if name == "git_checkout":      return _git_checkout(args)
+    # Excel / payments
+    if name == "excel_query":              return _excel_query(args)
+    if name == "pay_invoice":              _mut(allow_mutations); return _pay_invoice(args, client, allow_mutations)
+    if name == "reconcile_bank_statement": _mut(allow_mutations); return _reconcile_bank_statement(args, client, allow_mutations)
+    if name == "create_excel_file":        return _create_excel_file(args)
+    if name == "rag_search":               return _rag_search(args, client)
     raise ValueError(f"Unknown tool: {name}")
 
 
@@ -1665,3 +1713,274 @@ def _git_checkout(args):
     r = _run_git(["checkout", branch], cwd=path)
     return {"success": r["success"], "branch": branch, "path": path,
             "output": r.get("stdout") or r.get("stderr")}
+
+
+# ── Excel in-memory store (server-side file storage) ─────────────────────────
+
+from pathlib import Path as _Path
+_EXCEL_STORE_FILE = _Path(__file__).parent.parent / ".excel_store.json"
+_EXCEL_STORE: dict = {}
+
+
+def _load_excel_store():
+    global _EXCEL_STORE
+    try:
+        if _EXCEL_STORE_FILE.exists():
+            _EXCEL_STORE = json.loads(_EXCEL_STORE_FILE.read_text())
+    except Exception:
+        _EXCEL_STORE = {}
+
+
+def _save_excel_store():
+    try:
+        _EXCEL_STORE_FILE.write_text(json.dumps(_EXCEL_STORE, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+_load_excel_store()
+
+
+def store_excel(file_id: str, filename: str, headers: list, rows: list, total: int):
+    _EXCEL_STORE[file_id] = {"filename": filename, "headers": headers,
+                              "rows": rows, "total": total}
+    _save_excel_store()
+
+
+def _excel_query(args):
+    file_id  = args.get("file_id", "")
+    limit    = int(args.get("limit") or 200)
+    offset   = int(args.get("offset") or 0)
+    col      = args.get("filter_col", "")
+    val      = args.get("filter_val", "")
+    agg_col  = args.get("aggregate_col", "")
+    agg_func = (args.get("aggregate_func") or "sum").lower()
+
+    entry = _EXCEL_STORE.get(file_id)
+    if not entry:
+        return {"error": f"file_id '{file_id}' not found. Please re-upload the file."}
+
+    headers = entry["headers"]
+    rows    = entry["rows"]
+
+    if col and val:
+        try:
+            col_idx = headers.index(col)
+            rows = [r for r in rows if len(r) > col_idx and str(r[col_idx]).strip() == str(val).strip()]
+        except ValueError:
+            return {"error": f"Column '{col}' not found. Available: {headers}"}
+
+    if agg_col:
+        try:
+            col_idx = headers.index(agg_col)
+            nums = []
+            for r in rows:
+                try:
+                    nums.append(float(str(r[col_idx]).replace(",", "").strip()))
+                except (ValueError, IndexError):
+                    pass
+            if agg_func == "sum":
+                agg_result = sum(nums)
+            elif agg_func == "avg":
+                agg_result = sum(nums) / len(nums) if nums else 0
+            elif agg_func == "max":
+                agg_result = max(nums) if nums else 0
+            elif agg_func == "min":
+                agg_result = min(nums) if nums else 0
+            elif agg_func == "count":
+                agg_result = len(nums)
+            else:
+                agg_result = sum(nums)
+            return {"aggregate": {agg_func: agg_result, "column": agg_col, "row_count": len(nums)}}
+        except ValueError:
+            return {"error": f"Column '{agg_col}' not found. Available: {headers}"}
+
+    page = rows[offset:offset + limit]
+    return {
+        "filename": entry["filename"],
+        "headers":  headers,
+        "rows":     page,
+        "total":    entry["total"],
+        "returned": len(page),
+        "offset":   offset,
+    }
+
+
+def _pay_invoice(args, client, allow_mutations):
+    if not allow_mutations:
+        raise PermissionError("Mutations are disabled.")
+    invoice_name = args.get("invoice_name", "").strip()
+    journal_type = args.get("journal_type", "bank")
+
+    # Find invoice
+    invoices = client.search_read(
+        "account.move",
+        [["name", "=", invoice_name], ["state", "=", "posted"],
+         ["payment_state", "in", ["not_paid", "partial"]]],
+        ["id", "name", "amount_residual", "partner_id", "move_type"],
+        limit=1,
+    )
+    if not invoices:
+        # Try fuzzy search
+        invoices = client.search_read(
+            "account.move",
+            [["name", "like", invoice_name], ["state", "=", "posted"],
+             ["payment_state", "in", ["not_paid", "partial"]]],
+            ["id", "name", "amount_residual", "partner_id", "move_type"],
+            limit=1,
+        )
+    if not invoices:
+        return {"error": f"Invoice '{invoice_name}' not found or already paid."}
+
+    inv = invoices[0]
+    inv_id = inv["id"]
+
+    # Find journal
+    journals = client.search_read(
+        "account.journal",
+        [["type", "=", journal_type]],
+        ["id", "name"],
+        limit=1,
+    )
+    if not journals:
+        return {"error": f"No journal of type '{journal_type}' found."}
+    journal_id = journals[0]["id"]
+
+    # Use account.payment.register wizard
+    try:
+        ctx = {"active_model": "account.move", "active_ids": [inv_id], "active_id": inv_id}
+        wizard_id = client.execute("account.payment.register", "create",
+                                   [{"journal_id": journal_id}], {"context": ctx})
+        client.execute("account.payment.register", "action_create_payments",
+                       [[wizard_id]], {"context": ctx})
+        return {
+            "success": True,
+            "invoice": inv["name"],
+            "amount":  inv["amount_residual"],
+            "partner": inv["partner_id"][1] if inv.get("partner_id") else "",
+            "journal": journals[0]["name"],
+            "message": f"Payment created and reconciled for {inv['name']}",
+        }
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def _reconcile_bank_statement(args, client, allow_mutations):
+    if not allow_mutations:
+        raise PermissionError("Mutations are disabled.")
+    file_id    = args.get("file_id", "")
+    amount_col = args.get("amount_col", "")
+    date_col   = args.get("date_col", "")
+    desc_col   = args.get("desc_col", "")
+    journal_type = args.get("journal_type", "bank")
+
+    entry = _EXCEL_STORE.get(file_id)
+    if not entry:
+        return {"error": f"file_id '{file_id}' not found. Please re-upload the file."}
+
+    headers = entry["headers"]
+    rows    = entry["rows"]
+
+    def _col(name):
+        try:
+            return headers.index(name)
+        except ValueError:
+            # Try case-insensitive
+            for i, h in enumerate(headers):
+                if h.lower().strip() == name.lower().strip():
+                    return i
+            return -1
+
+    amt_idx  = _col(amount_col) if amount_col else -1
+    date_idx = _col(date_col)   if date_col   else -1
+    desc_idx = _col(desc_col)   if desc_col   else -1
+
+    if amt_idx < 0:
+        return {"error": f"Amount column '{amount_col}' not found. Available: {headers}"}
+
+    journals = client.search_read("account.journal", [["type", "=", journal_type]],
+                                  ["id", "name"], limit=1)
+    if not journals:
+        return {"error": f"No journal of type '{journal_type}' found."}
+    journal_id = journals[0]["id"]
+
+    results = []
+    for i, row in enumerate(rows):
+        try:
+            raw_amt = str(row[amt_idx]).replace(",", "").strip()
+            amount  = float(raw_amt)
+        except (ValueError, IndexError):
+            results.append({"row": i + 1, "status": "skipped", "reason": "invalid amount"})
+            continue
+
+        abs_amount = abs(amount)
+        move_type  = "out_invoice" if amount > 0 else "in_invoice"
+
+        invoices = client.search_read(
+            "account.move",
+            [["move_type", "=", move_type], ["state", "=", "posted"],
+             ["payment_state", "in", ["not_paid", "partial"]],
+             ["amount_residual", "=", abs_amount]],
+            ["id", "name", "amount_residual", "partner_id"],
+            limit=1,
+        )
+        if not invoices:
+            results.append({"row": i + 1, "amount": abs_amount, "status": "not_matched",
+                            "reason": f"No open {move_type} found for amount {abs_amount}"})
+            continue
+
+        inv = invoices[0]
+        try:
+            ctx = {"active_model": "account.move", "active_ids": [inv["id"]], "active_id": inv["id"]}
+            wizard_id = client.execute("account.payment.register", "create",
+                                       [{"journal_id": journal_id}], {"context": ctx})
+            client.execute("account.payment.register", "action_create_payments",
+                           [[wizard_id]], {"context": ctx})
+            results.append({
+                "row":     i + 1,
+                "status":  "reconciled",
+                "invoice": inv["name"],
+                "amount":  abs_amount,
+                "partner": inv["partner_id"][1] if inv.get("partner_id") else "",
+            })
+        except Exception as e:
+            results.append({"row": i + 1, "amount": abs_amount, "status": "failed", "reason": str(e)})
+
+    reconciled = sum(1 for r in results if r["status"] == "reconciled")
+    failed     = sum(1 for r in results if r["status"] == "failed")
+    skipped    = sum(1 for r in results if r["status"] in ("skipped", "not_matched"))
+    return {
+        "summary": {"reconciled": reconciled, "failed": failed, "skipped": skipped, "total": len(rows)},
+        "details": results,
+    }
+
+
+def _create_excel_file(args):
+    headers  = args.get("headers") or []
+    rows     = args.get("rows") or []
+    filename = (args.get("filename") or "export") + ".xlsx"
+    try:
+        import openpyxl, base64
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(headers)
+        for r in rows:
+            ws.append(r)
+        buf = io.BytesIO()
+        wb.save(buf)
+        content_b64 = base64.b64encode(buf.getvalue()).decode()
+        return {"type": "export", "filename": filename, "format": "xlsx",
+                "content_b64": content_b64, "record_count": len(rows)}
+    except ImportError:
+        return {"error": "openpyxl not installed. Run: pip install openpyxl"}
+
+
+def _rag_search(args, client=None):
+    query = args.get("query", "")
+    k     = int(args.get("k") or 5)
+    try:
+        from .rag import search_documents
+        results = search_documents(query, k=k)
+        return {"results": results}
+    except Exception as e:
+        return {"error": str(e), "results": []}
