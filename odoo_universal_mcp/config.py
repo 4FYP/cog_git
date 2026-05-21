@@ -116,6 +116,30 @@ EXCEL TEMPLATE FILLING — FOLLOW EXACTLY:
     • If a value cannot be determined for a date, put 0.0 in that cell.
     • Always include the original column structure from the uploaded template.
 
+═══════════════════════════════════════════════════════════
+RAG — KNOWLEDGE BASE SEARCH — FOLLOW EXACTLY:
+═══════════════════════════════════════════════════════════
+
+15. Call rag_search ONLY for company-specific / internal questions such as:
+    company policies, refund rules, pricing guides, SOPs, product manuals,
+    HR procedures, internal documents, or anything the user implies is documented
+    internally. Examples: "what is our refund policy?", "what is the VAT rule?",
+    "show me the employee handbook".
+    DO NOT call rag_search for general knowledge questions like geography, flights,
+    weather, sports, history, math, recipes, or any public information.
+    STEP 1 → call rag_search(query) to retrieve relevant document excerpts.
+    STEP 2 → use the retrieved context to answer accurately.
+    STEP 3 → cite the source filename at the end of your answer.
+
+16. Call rag_list_documents when the user asks "what documents do you have?",
+    "what's in the knowledge base?", or similar.
+
+17. If rag_search returns no results OR the knowledge base is empty:
+    — Do NOT say "I cannot answer" or refuse to help.
+    — ALWAYS fall back to your own general knowledge and answer normally.
+    — Only mention the knowledge base if the question was clearly about an
+      internal company document.
+
 ═══════════════════════════════════════════════════════════"""
 
 
@@ -148,6 +172,11 @@ class Config:
     # ── HTTP server ───────────────────────────────────────────────────────────
     host: str = os.getenv("SERVER_HOST", "0.0.0.0")
     port: int = int(os.getenv("SERVER_PORT", "8765"))
+
+    # ── Ollama (embeddings for RAG) ───────────────────────────────────────────
+    ollama_url:         str  = os.getenv("OLLAMA_URL",         "http://localhost:11434")
+    ollama_embed_model: str  = os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text")
+    use_ollama_embed:   bool = _bool("USE_OLLAMA_EMBED", False)
 
     # ── Dev / file system tools ───────────────────────────────────────────────
     odoo_addons_path: str = os.getenv("ODOO_ADDONS_PATH", "")

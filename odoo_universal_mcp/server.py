@@ -120,6 +120,7 @@ def get_odoo() -> OdooClient:
 
 
 def make_agent() -> DeepSeekAgent:
+    """General-purpose agent — used for health checks and the legacy /chat endpoint."""
     return DeepSeekAgent(
         api_key=cfg.deepseek_api_key,
         api_base=cfg.deepseek_api_base,
@@ -132,6 +133,29 @@ def make_agent() -> DeepSeekAgent:
         blocked_models=cfg.blocked_models,
         system_prompt=cfg.system_prompt,
     )
+
+
+def route_agent(message: str, client) -> tuple:
+    """Classify message → pick agent profile → return (agent, task_type, label)."""
+    from .router import classify_task, get_profile
+    task_type = classify_task(message)
+    profile   = get_profile(task_type)
+    _log.info("Router: '%s…' → task_type=%s  agent=%s  model=%s",
+              message[:60], task_type, profile['label'], profile['model'])
+    agent = DeepSeekAgent(
+        api_key=cfg.deepseek_api_key,
+        api_base=cfg.deepseek_api_base,
+        model=profile['model'],
+        temperature=profile['temperature'],
+        max_tokens=profile['max_tokens'],
+        max_iterations=profile['max_iterations'],
+        client=client,
+        allow_mutations=cfg.allow_mutations,
+        blocked_models=cfg.blocked_models,
+        system_prompt=cfg.system_prompt,
+        use_tools=profile['use_tools'],
+    )
+    return agent, task_type, profile['label']
 
 
 # ─────────────────────────── /login  /logout  /admin ─────────────────────────
@@ -751,6 +775,7 @@ def chat_ui():
       <a class="sb-link" href="/tools" target="_blank">🔧 Tools</a>
       <a class="sb-link" href="/health" target="_blank">💚 Health</a>
       <button class="sb-link" onclick="openConfig()">⚙ Settings</button>
+      <a class="sb-link" href="/rag/documents" target="_blank">📄 Knowledge Base</a>
       <a class="sb-link" href="/logout">🚪 Logout</a>
       <div class="sb-avatar">
         <div class="sb-av-circle">{initials}</div>
@@ -1413,8 +1438,10 @@ def chat():
     history.append({"role": "user", "content": message})
 
     try:
-        agent  = make_agent()
+        agent, task_type, agent_label = route_agent(message, get_odoo())
         result = agent.chat(history)
+        result['task_type']   = task_type
+        result['agent_used']  = agent_label
     except Exception as e:
         _log.exception("Chat error")
         return jsonify({"error": str(e)}), 500
@@ -1489,19 +1516,10 @@ def chat_session():
 
     try:
         sess_client = OdooClient(url=conn_url, db=conn_db, username=conn_user, password=conn_pass)
-        agent = DeepSeekAgent(
-            api_key=cfg.deepseek_api_key,
-            api_base=cfg.deepseek_api_base,
-            model=cfg.deepseek_model,
-            temperature=cfg.temperature,
-            max_tokens=cfg.max_tokens,
-            max_iterations=cfg.max_iterations,
-            client=sess_client,
-            allow_mutations=cfg.allow_mutations,
-            blocked_models=cfg.blocked_models,
-            system_prompt=cfg.system_prompt,
-        )
+        agent, task_type, agent_label = route_agent(message, sess_client)
         result = agent.chat(history)
+        result['task_type']  = task_type
+        result['agent_used'] = agent_label
     except Exception as e:
         _log.exception("Chat session error")
         # Remove the user message we just appended so history stays clean
@@ -1648,6 +1666,200 @@ def file_parse():
     except Exception as e:
         _log.exception("File parse error")
         return jsonify({"error": f"Failed to parse file: {e}"}), 500
+
+
+# ─────────────────────────────── /rag ────────────────────────────────────────
+
+@app.get("/rag/documents")
+@login_required
+def rag_documents_page():
+    """Document management UI for the RAG knowledge base."""
+    try:
+        from .rag import list_documents
+        docs   = list_documents()
+        rag_ok = True
+    except ImportError:
+        docs   = []
+        rag_ok = False
+
+    rows_html = ""
+    for d in docs:
+        rows_html += (
+            f"<tr>"
+            f"<td>{d['filename']}</td>"
+            f"<td style='text-align:center'>{d['chunks']}</td>"
+            f"<td>"
+            f"<form method='POST' action='/rag/document/{d['doc_id']}/delete' style='display:inline'>"
+            f"<button class='danger' onclick=\"return confirm('Remove this document?')\">Remove</button>"
+            f"</form>"
+            f"</td></tr>"
+        )
+    if not rows_html:
+        rows_html = "<tr><td colspan='3' style='color:#8b949e;text-align:center'>No documents indexed yet</td></tr>"
+
+    not_installed = ""
+    if not rag_ok:
+        not_installed = (
+            '<div style="background:#1a0808;border:1px solid #3d1a1a;color:#f87171;'
+            'padding:.75rem 1rem;border-radius:6px;margin-bottom:1rem">'
+            'chromadb not installed. Run: <code>pip install chromadb pypdf</code> '
+            'then restart the server.</div>'
+        )
+
+    html = f"""<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Knowledge Base — CF AI</title>
+  <style>
+    *{{box-sizing:border-box;margin:0;padding:0}}
+    body{{font-family:system-ui,sans-serif;background:#0d1117;color:#e6edf3;padding:2rem}}
+    h1{{margin-bottom:1.5rem;font-size:1.3rem}}
+    nav{{margin-bottom:1.5rem}}
+    nav a{{color:#58a6ff;text-decoration:none;margin-right:1rem;font-size:.85rem}}
+    table{{width:100%;border-collapse:collapse;margin-bottom:2rem}}
+    th,td{{border:1px solid #30363d;padding:.5rem .8rem;text-align:left;font-size:.85rem}}
+    th{{background:#161b22;color:#8b949e}}
+    button{{background:#238636;color:#fff;border:none;border-radius:4px;padding:.35rem .8rem;cursor:pointer;font-size:.85rem}}
+    button.danger{{background:#b91c1c}}
+    button:hover{{opacity:.85}}
+    .card{{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:1.5rem;max-width:520px}}
+    h2{{font-size:1rem;margin-bottom:.5rem;color:#8b949e}}
+    .sub{{font-size:.78rem;color:#6b7280;margin-bottom:1rem;line-height:1.5}}
+    .row{{display:flex;gap:.5rem;margin-bottom:.8rem;align-items:center}}
+    .row label{{width:70px;font-size:.82rem;color:#8b949e;flex-shrink:0}}
+    input[type=file]{{background:#0d1117;border:1px solid #30363d;border-radius:4px;
+      padding:.35rem .6rem;color:#e6edf3;font-size:.82rem;flex:1}}
+    .msg{{margin-top:.7rem;padding:.4rem .8rem;border-radius:6px;font-size:.82rem}}
+    .msg.ok{{background:#0a1a0a;border:1px solid #1a3a1a;color:#4ade80}}
+    .msg.err{{background:#1a0a0a;border:1px solid #3d1a1a;color:#f87171}}
+    code{{background:#0d1117;padding:2px 6px;border-radius:3px;font-size:.8rem;border:1px solid #30363d}}
+  </style>
+</head>
+<body>
+  <nav><a href="/chat">← Back to Chat</a><a href="/logout">Logout</a></nav>
+  <h1>📄 Knowledge Base</h1>
+  {not_installed}
+
+  <table>
+    <tr><th>Document</th><th>Chunks</th><th>Actions</th></tr>
+    {rows_html}
+  </table>
+
+  <div class="card">
+    <h2>Upload Document</h2>
+    <p class="sub">Supports PDF, TXT, and CSV files. Documents are chunked and indexed for
+    semantic search — DeepSeek will automatically search them when relevant.</p>
+    <div id="msg"></div>
+    <div class="row">
+      <label>File</label>
+      <input type="file" id="fileInput" accept=".pdf,.txt,.csv">
+    </div>
+    <button onclick="uploadFile()">Upload &amp; Index</button>
+  </div>
+
+<script>
+async function uploadFile() {{
+  const input = document.getElementById('fileInput');
+  const msg   = document.getElementById('msg');
+  if (!input.files[0]) {{ msg.innerHTML = '<div class="msg err">Please select a file.</div>'; return; }}
+  const file = input.files[0];
+  msg.innerHTML = '<div class="msg">⏳ Uploading and indexing — this may take a moment...</div>';
+  const reader = new FileReader();
+  reader.onload = async function(e) {{
+    const b64 = e.target.result.split(',')[1];
+    try {{
+      const res  = await fetch('/rag/upload', {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{file_b64: b64, filename: file.name, mime: file.type}})
+      }});
+      const data = await res.json();
+      if (data.error) {{
+        msg.innerHTML = '<div class="msg err">⚠ ' + data.error + '</div>';
+      }} else {{
+        msg.innerHTML = '<div class="msg ok">✓ Indexed ' + data.chunks + ' chunks from <strong>' + data.filename + '</strong></div>';
+        setTimeout(() => location.reload(), 1800);
+      }}
+    }} catch(e) {{
+      msg.innerHTML = '<div class="msg err">⚠ Network error: ' + e.message + '</div>';
+    }}
+  }};
+  reader.readAsDataURL(file);
+}}
+</script>
+</body>
+</html>"""
+    return Response(html, content_type="text/html")
+
+
+@app.post("/rag/upload")
+@login_required
+def rag_upload():
+    """Upload and index a document into the RAG knowledge base."""
+    import base64
+    body     = request.get_json(silent=True) or {}
+    file_b64 = body.get("file_b64", "")
+    filename = (body.get("filename") or "document.txt").strip()
+    mime     = (body.get("mime") or "").lower()
+
+    if not file_b64:
+        return jsonify({"error": "file_b64 is required"}), 400
+    try:
+        raw = base64.b64decode(file_b64)
+    except Exception as e:
+        return jsonify({"error": f"Invalid base64: {e}"}), 400
+
+    try:
+        if filename.lower().endswith(".pdf") or "pdf" in mime:
+            from .rag import pdf_to_text
+            text = pdf_to_text(raw)
+        elif filename.lower().endswith(".csv"):
+            text = raw.decode("utf-8-sig", errors="replace")
+        else:
+            text = raw.decode("utf-8", errors="replace")
+    except ImportError as e:
+        return jsonify({"error": str(e)}), 500
+    except Exception as e:
+        return jsonify({"error": f"Failed to extract text: {e}"}), 400
+
+    if not text.strip():
+        return jsonify({"error": "No text could be extracted from the file"}), 400
+
+    try:
+        from .rag import add_document
+        result = add_document(filename, text)
+    except ImportError:
+        return jsonify({"error": "chromadb not installed. Run: pip install chromadb pypdf"}), 500
+    except Exception as e:
+        _log.exception("RAG upload error")
+        return jsonify({"error": str(e)}), 500
+
+    return jsonify(result)
+
+
+@app.post("/rag/document/<doc_id>/delete")
+@login_required
+def rag_document_delete_form(doc_id: str):
+    """Delete a document (form POST from the UI)."""
+    try:
+        from .rag import delete_document
+        delete_document(doc_id)
+    except Exception as e:
+        _log.warning("RAG delete error: %s", e)
+    return redirect("/rag/documents")
+
+
+@app.delete("/rag/document/<doc_id>")
+@login_required
+def rag_document_delete_api(doc_id: str):
+    """Delete a document (JSON API)."""
+    try:
+        from .rag import delete_document
+        result = delete_document(doc_id)
+        return jsonify(result)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 
 # ──────────────────────── /v1/chat/completions (OpenAI-compatible) ────────────

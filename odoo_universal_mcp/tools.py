@@ -436,6 +436,21 @@ TOOL_DEFINITIONS = [
         "res_id":        _i("ID of the source record"),
         "phone":         _s("Phone/mobile number to send to (overrides record phone)")},
        ["res_model", "res_id"]),
+
+    # ── RAG / Knowledge Base ──────────────────────────────────────────────────
+    _f("rag_search",
+       "Search the company knowledge base — indexed PDFs, manuals, policies, and documents. "
+       "Use this when the user asks about internal documents, company policies, product manuals, "
+       "SOPs, procedures, or any information that may be in uploaded documents. "
+       "Returns relevant text excerpts with source filenames and relevance scores.",
+       {"query":     _s("Natural language search query e.g. 'refund policy' or 'VAT calculation rules'"),
+        "n_results": _i("Number of relevant chunks to retrieve (default 5, max 10)")},
+       ["query"]),
+
+    _f("rag_list_documents",
+       "List all documents currently indexed in the company knowledge base. "
+       "Use when the user asks what documents are available for search.",
+       {}),
 ]
 
 
@@ -513,6 +528,9 @@ def _dispatch(name, args, client, allow_mutations, blocked):
     if name == "git_push":          return _git_push(args)
     if name == "git_create_branch": return _git_create_branch(args)
     if name == "git_checkout":      return _git_checkout(args)
+    # RAG
+    if name == "rag_search":         return _rag_search(args)
+    if name == "rag_list_documents": return _rag_list_docs(args)
     raise ValueError(f"Unknown tool: {name}")
 
 
@@ -1709,3 +1727,27 @@ def _git_checkout(args):
     r = _run_git(["checkout", branch], cwd=path)
     return {"success": r["success"], "branch": branch, "path": path,
             "output": r.get("stdout") or r.get("stderr")}
+
+
+# ── RAG / Knowledge Base implementations ──────────────────────────────────────
+
+def _rag_search(args):
+    from .rag import search as _search
+    query     = (args.get("query") or "").strip()
+    n_results = min(int(args.get("n_results") or 5), 10)
+    if not query:
+        return {"error": "query is required"}
+    result = _search(query, n_results)
+    if result.get("results"):
+        context = "\n\n---\n\n".join(
+            f"[Source: {r['filename']} | Score: {r['score']}]\n{r['text']}"
+            for r in result["results"]
+        )
+        result["context"] = context
+    return result
+
+
+def _rag_list_docs(_args):
+    from .rag import list_documents
+    docs = list_documents()
+    return {"count": len(docs), "documents": docs}
