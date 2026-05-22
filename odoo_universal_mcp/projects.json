@@ -1,0 +1,26 @@
+{
+  "admin": [
+    {
+      "name": "Ray Construction",
+      "odoo_url": "http://209.38.66.156:8019",
+      "odoo_db": "Ray_UAT",
+      "odoo_user": "admin",
+      "odoo_password": "admin",
+      "github_repo": "cognitiveforce/Proptech-18",
+      "github_branch": "main",
+      "created_at": "2026-05-22T05:35:55.592479",
+      "active": false
+    },
+    {
+      "name": "Protein Carbs",
+      "odoo_url": "https://proteincarb-uat-32233070.dev.odoo.com",
+      "odoo_db": "proteincarb-uat-32233070",
+      "odoo_user": "admin",
+      "odoo_password": "admin",
+      "github_repo": "cognitiveforce/Proptech-18",
+      "github_branch": "main",
+      "created_at": "2026-05-22T05:41:51.221548",
+      "active": true
+    }
+  ]
+}

@@ -119,6 +119,8 @@ class Config:
 
     # ── GitHub / Git ──────────────────────────────────────────────────────────
     github_token:     str = os.getenv("GITHUB_TOKEN",     "")
+    github_repo:      str = os.getenv("GITHUB_REPO",      "")   # e.g. "owner/repo-name"
+    github_branch:    str = os.getenv("GITHUB_BRANCH",    "main")
     git_user_name:    str = os.getenv("GIT_USER_NAME",    "")
     git_user_email:   str = os.getenv("GIT_USER_EMAIL",   "")
 

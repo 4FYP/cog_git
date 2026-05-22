@@ -45,6 +45,10 @@ from .config import cfg
 from .odoo_client import OdooClient
 from .agent import DeepSeekAgent
 from .tools import TOOL_DEFINITIONS, execute_tool, store_excel
+from .chat_history import get_sessions, record_session, delete_session
+from .projects import (get_projects, get_active_project, save_project,
+                       update_active_project, switch_project as _switch_project,
+                       delete_project as _delete_project)
 from .auth import (login_required, api_auth_required, require_role,
                    verify_user, ensure_default_admin, get_all_users,
                    add_user, remove_user, change_password, set_active)
@@ -75,9 +79,10 @@ def get_odoo() -> OdooClient:
     """Return the OdooClient for the current user's session, creating one if needed."""
     url      = (session.get("odoo_url")      or cfg.odoo_url      or "").rstrip("/")
     db       = (session.get("odoo_db")       or cfg.odoo_db       or "")
-    username = (session.get("username")      or cfg.odoo_user     or "")
+    username = (session.get("odoo_user") or session.get("username") or cfg.odoo_user or "")
     password = (session.get("odoo_password") or cfg.odoo_password or "")
     key      = f"{url}|{db}|{username}"
+    _log.debug("get_odoo: url=%s db=%s user=%s", url, db, username)
 
     with _pool_lock:
         entry = _odoo_pool.get(key)
@@ -450,7 +455,10 @@ def connect_login():
         role = "admin" if is_admin else "user"
     except Exception:
         role = "user"
-    session["username"]      = email
+    # Keep original app identity stable across project additions
+    if not session.get("username"):
+        session["username"] = email
+    session["odoo_user"]     = email
     session["role"]          = role
     session["uid"]           = uid
     session["odoo_url"]      = url
@@ -608,6 +616,8 @@ def _update_env_and_reload(updates: dict):
         elif k == "ALLOW_MUTATIONS":
             cfg.allow_mutations = v.lower() in ("1", "true", "yes")
         elif k == "GITHUB_TOKEN":      cfg.github_token = v
+        elif k == "GITHUB_REPO":       cfg.github_repo = v
+        elif k == "GITHUB_BRANCH":     cfg.github_branch = v
         elif k == "GIT_USER_NAME":     cfg.git_user_name = v
         elif k == "GIT_USER_EMAIL":    cfg.git_user_email = v
 
@@ -635,6 +645,8 @@ def admin_config_get():
         "MAX_ITERATIONS":    str(cfg.max_iterations),
         "ALLOW_MUTATIONS":   "true" if cfg.allow_mutations else "false",
         "GITHUB_TOKEN":      m(cfg.github_token),
+        "GITHUB_REPO":       cfg.github_repo,
+        "GITHUB_BRANCH":     cfg.github_branch,
         "GIT_USER_NAME":     cfg.git_user_name,
         "GIT_USER_EMAIL":    cfg.git_user_email,
     })
@@ -654,16 +666,143 @@ def admin_config_save():
         return jsonify({"error": str(e)}), 500
 
 
+@app.post("/setup/github")
+@login_required
+def setup_github():
+    """Save GitHub/Git config during setup flow — only requires login, not admin."""
+    body = request.get_json(silent=True) or {}
+    allowed = {"GITHUB_TOKEN", "GITHUB_REPO", "GITHUB_BRANCH", "GIT_USER_NAME", "GIT_USER_EMAIL"}
+    filtered = {k: v for k, v in body.items() if k in allowed}
+    try:
+        _update_env_and_reload(filtered)
+        # Also persist github details into the active project
+        if session.get("username"):
+            fields = {}
+            if "GITHUB_REPO"   in filtered: fields["github_repo"]   = filtered["GITHUB_REPO"]
+            if "GITHUB_BRANCH" in filtered: fields["github_branch"] = filtered["GITHUB_BRANCH"]
+            if fields:
+                update_active_project(session["username"], fields)
+        return jsonify({"success": True})
+    except Exception as e:
+        _log.exception("GitHub setup save error")
+        return jsonify({"error": str(e)}), 500
+
+
+# ─────────────────────────────── /projects ───────────────────────────────────
+
+@app.get("/projects")
+@login_required
+def projects_list():
+    return jsonify({"projects": get_projects(session["username"])})
+
+
+@app.post("/projects/save")
+@login_required
+def projects_save():
+    body = request.get_json(silent=True) or {}
+    name = (body.get("name") or "").strip()
+    if not name:
+        return jsonify({"error": "name required"}), 400
+    username = session["username"]
+    project = {
+        "name": name,
+        "odoo_url":      session.get("odoo_url", ""),
+        "odoo_db":       session.get("odoo_db", ""),
+        "odoo_user":     session.get("odoo_user", session.get("username", "")),
+        "odoo_password": session.get("odoo_password", ""),
+        "github_repo":   body.get("github_repo", cfg.github_repo),
+        "github_branch": body.get("github_branch", cfg.github_branch),
+    }
+    save_project(username, project)
+    _log.info("Project saved: %s for %s", name, username)
+    return jsonify({"ok": True})
+
+
+@app.post("/projects/switch")
+@login_required
+def projects_switch():
+    body = request.get_json(silent=True) or {}
+    name = (body.get("name") or "").strip()
+    if not name:
+        return jsonify({"error": "name required"}), 400
+    username = session["username"]
+    project = _switch_project(username, name)
+    if not project:
+        return jsonify({"error": f"Project '{name}' not found"}), 404
+    # Update session with new project's connection details
+    old_key = f"{session.get('odoo_url','').rstrip('/')}|{session.get('odoo_db','')}|{session.get('odoo_user', session.get('username',''))}"
+    session["odoo_url"]      = project["odoo_url"]
+    session["odoo_db"]       = project["odoo_db"]
+    session["odoo_user"]     = project.get("odoo_user", session["username"])
+    session["odoo_password"] = project.get("odoo_password", "")
+    session["setup_url"]     = project["odoo_url"]
+    session["setup_db"]      = project["odoo_db"]
+    session.modified         = True   # force Flask to write the updated session cookie
+    # Evict entire pool so a fresh connection is made for the new project
+    with _pool_lock:
+        _odoo_pool.pop(old_key, None)
+        _odoo_pool.clear()   # clear all to avoid any stale entries
+    _log.info("Switched to project '%s' db=%s for %s", name, project["odoo_db"], username)
+    return jsonify({"ok": True, "project": project})
+
+
+@app.post("/projects/delete")
+@login_required
+def projects_delete():
+    body = request.get_json(silent=True) or {}
+    name = (body.get("name") or "").strip()
+    if not name:
+        return jsonify({"error": "name required"}), 400
+    _delete_project(session["username"], name)
+    return jsonify({"ok": True})
+
+
+# ─────────────────────────── /sessions/history ───────────────────────────────
+
+def _active_project_name() -> str:
+    username = session.get("username", "")
+    proj = get_active_project(username) if username else None
+    return (proj or {}).get("name", session.get("odoo_db") or cfg.odoo_db or "default")
+
+
+@app.get("/sessions/history")
+@login_required
+def sessions_history():
+    return jsonify({"sessions": get_sessions(session["username"], _active_project_name())})
+
+
+@app.post("/sessions/record")
+@login_required
+def sessions_record():
+    body = request.get_json(silent=True) or {}
+    sid   = (body.get("session_id") or "").strip()
+    title = (body.get("title") or "").strip()
+    count = int(body.get("msg_count", 0))
+    if not sid or not title:
+        return jsonify({"error": "session_id and title required"}), 400
+    record_session(session["username"], _active_project_name(), sid, title, count)
+    return jsonify({"ok": True})
+
+
+@app.delete("/sessions/history/<session_id>")
+@login_required
+def sessions_delete(session_id: str):
+    delete_session(session["username"], _active_project_name(), session_id)
+    return jsonify({"ok": True})
+
+
 # ─────────────────────────────── /chat ───────────────────────────────────────
 
 @app.get("/chat")
 def chat_ui():
     """Browser chat UI — accessible unauthenticated; shows Setup DB modal when not logged in."""
-    is_logged_in = bool(session.get("username"))
-    is_admin     = session.get("role") == "admin"
-    username     = session.get("username", "")
-    initials     = ("".join(p[0].upper() for p in username.split()[:2]) or username[:2].upper()) if username else "?"
-    connected_db = session.get("odoo_db") or cfg.odoo_db or ""
+    is_logged_in  = bool(session.get("username"))
+    is_admin      = session.get("role") == "admin"
+    username      = session.get("username", "")
+    initials      = ("".join(p[0].upper() for p in username.split()[:2]) or username[:2].upper()) if username else "?"
+    connected_db  = session.get("odoo_db") or cfg.odoo_db or ""
+    active_proj   = get_active_project(username) if is_logged_in else None
+    active_proj_name = (active_proj or {}).get("name", connected_db or "No Project")
 
     _confirm_msg = "Sign out and disconnect from Odoo?"
     if is_logged_in:
@@ -729,6 +868,9 @@ def chat_ui():
     .sb-item.active{{background:#ede9fe;color:#4338ca;border:1px solid #c4b5fd}}
     .sb-item-icon{{font-size:.75rem;flex-shrink:0}}
     .sb-item-name{{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+    .sb-item-del{{display:none;font-size:.65rem;color:#9ca3af;padding:1px 4px;border-radius:3px;cursor:pointer;flex-shrink:0}}
+    .sb-item:hover .sb-item-del{{display:block}}
+    .sb-item-del:hover{{color:#dc2626;background:#fef2f2}}
     .sb-bottom{{border-top:1px solid #e5e7eb;padding:.7rem .7rem}}
     .sb-link{{display:flex;align-items:center;gap:.5rem;padding:.4rem .5rem;border-radius:6px;font-size:.78rem;color:#666;cursor:pointer;text-decoration:none;background:none;border:none;width:100%;transition:all .12s}}
     .sb-link:hover{{color:#111;background:#f3f4f6}}
@@ -868,6 +1010,24 @@ def chat_ui():
 
     a{{color:#6366f1;text-decoration:none}} a:hover{{text-decoration:underline}}
     select option{{background:#fff}}
+
+    /* ── Project switcher ── */
+    .proj-wrap{{position:relative;padding:6px 8px 0}}
+    .proj-btn{{display:flex;align-items:center;gap:.4rem;width:100%;background:#f3f4f6;border:1px solid #e0e0e0;border-radius:8px;padding:.45rem .65rem;cursor:pointer;font-size:.8rem;color:#374151;transition:all .15s;text-align:left}}
+    .proj-btn:hover{{background:#ede9fe;border-color:#c4b5fd;color:#4338ca}}
+    .proj-btn-name{{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}}
+    .proj-btn-chevron{{flex-shrink:0;transition:transform .15s;color:#9ca3af}}
+    .proj-btn-chevron.open{{transform:rotate(180deg)}}
+    .proj-dd{{display:none;position:absolute;top:calc(100% - 2px);left:8px;right:8px;background:#fff;border:1px solid #e0e0e0;border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.12);z-index:500;overflow:hidden}}
+    .proj-dd.open{{display:block}}
+    .proj-dd-item{{display:flex;align-items:center;gap:.45rem;padding:.5rem .75rem;cursor:pointer;font-size:.8rem;color:#374151;transition:background .1s}}
+    .proj-dd-item:hover{{background:#f3f4f6}}
+    .proj-dd-item.active{{background:#ede9fe;color:#4338ca;font-weight:600}}
+    .proj-dd-item-name{{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+    .proj-dd-del{{color:#dc2626;font-size:.7rem;padding:1px 5px;border-radius:3px;cursor:pointer;opacity:.6}}
+    .proj-dd-del:hover{{opacity:1;background:#fef2f2}}
+    .proj-dd-add{{display:flex;align-items:center;gap:.4rem;padding:.5rem .75rem;cursor:pointer;font-size:.78rem;color:#6366f1;border-top:1px solid #f0f0f0;transition:background .1s;font-weight:600}}
+    .proj-dd-add:hover{{background:#ede9fe}}
   </style>
 </head>
 <body>
@@ -878,8 +1038,17 @@ def chat_ui():
       <div class="sb-logo"><img src="/logo.gif" alt="CognitiveForce_AI"></div>
       <div>
         <div class="sb-brand-name">CognitiveForce_AI</div>
-        <div class="sb-brand-sub">{connected_db}</div>
       </div>
+    </div>
+
+    <!-- Project switcher -->
+    <div class="proj-wrap" id="projWrap">
+      <button class="proj-btn" onclick="toggleProjDD()" id="projBtn">
+        <span>🗄</span>
+        <span class="proj-btn-name" id="projBtnName">{active_proj_name}</span>
+        <svg class="proj-btn-chevron" id="projChevron" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="2,4 6,8 10,4"/></svg>
+      </button>
+      <div class="proj-dd" id="projDD"></div>
     </div>
 
     <button class="sb-new" onclick="newSession()">
@@ -1017,6 +1186,23 @@ def chat_ui():
     }}
     renderHistory();
     setActiveHistoryItem(id);
+    // Persist to server
+    fetch('/sessions/record', {{
+      method: 'POST',
+      headers: {{'Content-Type': 'application/json'}},
+      body: JSON.stringify({{session_id: id, title, msg_count: msgCount}})
+    }}).catch(() => {{}});
+  }}
+
+  async function loadSessionHistory() {{
+    try {{
+      const res  = await fetch('/sessions/history');
+      if (!res.ok) return;
+      const data = await res.json();
+      const sessions = data.sessions || [];
+      sessionList = sessions;
+      renderHistory();
+    }} catch(e) {{}}
   }}
 
   function renderHistory() {{
@@ -1026,11 +1212,34 @@ def chat_ui():
       const item = document.createElement('div');
       item.className = 'sb-item' + (s.id === sessionId ? ' active' : '');
       item.dataset.id = s.id;
-      item.innerHTML = '<span class="sb-item-icon">💬</span>'
-        + '<span class="sb-item-name">' + escHtml(s.title || s.id) + '</span>';
+
+      const icon = document.createElement('span');
+      icon.className = 'sb-item-icon';
+      icon.textContent = '💬';
+
+      const name = document.createElement('span');
+      name.className = 'sb-item-name';
+      name.textContent = s.title || s.id;
+
+      const del = document.createElement('span');
+      del.className = 'sb-item-del';
+      del.textContent = '✕';
+      del.title = 'Delete';
+      del.onclick = (e) => {{ e.stopPropagation(); deleteHistoryItem(s.id); }};
+
+      item.appendChild(icon);
+      item.appendChild(name);
+      item.appendChild(del);
       item.onclick = () => switchSession(s.id);
       el.appendChild(item);
     }});
+  }}
+
+  async function deleteHistoryItem(id) {{
+    await fetch('/sessions/history/' + id, {{method: 'DELETE'}}).catch(() => {{}});
+    sessionList = sessionList.filter(s => s.id !== id);
+    renderHistory();
+    if (sessionId === id) newSession();
   }}
 
   function setActiveHistoryItem(id) {{
@@ -1039,15 +1248,41 @@ def chat_ui():
     }});
   }}
 
-  function switchSession(id) {{
+  async function switchSession(id) {{
     const s = sessionList.find(x => x.id === id);
     if (!s) return;
     sessionId = id;
+    msgCount  = s.msgCount || 0;
     document.getElementById('tb-title').textContent = s.title || id;
-    updateMsgCount(s.msgCount || 0);
+    updateMsgCount(msgCount);
     setActiveHistoryItem(id);
-    // Cannot reload old messages (server doesn't expose session history yet)
-    // Just navigate the sidebar state — messages div reflects current convo
+
+    const msgs = document.getElementById('messages');
+    msgs.innerHTML = '<div style="text-align:center;color:#9ca3af;padding:3rem;font-size:.82rem">Loading…</div>';
+
+    try {{
+      const res  = await fetch('/chat/session/' + id);
+      const data = await res.json();
+      msgs.innerHTML = '';
+
+      if (!data.found || !data.messages || data.messages.length === 0) {{
+        // Session expired (server restarted) — show notice
+        const notice = document.createElement('div');
+        notice.style.cssText = 'text-align:center;color:#9ca3af;padding:3rem;font-size:.82rem;line-height:1.6';
+        notice.innerHTML = '💬 <strong>' + escHtml(s.title) + '</strong><br>Messages are no longer available (server was restarted).<br>You can continue this topic by typing below.';
+        msgs.appendChild(notice);
+      }} else {{
+        data.messages.forEach(m => {{
+          if (m.role === 'user' || m.role === 'assistant') {{
+            let content = typeof m.content === 'string' ? m.content : JSON.stringify(m.content);
+            if (m.role === 'user') content = stripRagPrefix(content);
+            appendMessage(m.role, content, '', [], []);
+          }}
+        }});
+      }}
+    }} catch(e) {{
+      msgs.innerHTML = '';
+    }}
   }}
 
   function escHtml(t) {{
@@ -1105,7 +1340,7 @@ def chat_ui():
     }}
 
     msgCount++;
-    appendMessage('user', userDisplay, '', [], [], userImageUrl);
+    appendMessage('user', stripRagPrefix(userDisplay), '', [], [], userImageUrl);
     const typing = appendTyping();
     document.getElementById('send').disabled = true;
 
@@ -1142,6 +1377,12 @@ def chat_ui():
 
     document.getElementById('send').disabled = false;
     input.focus();
+  }}
+
+  // ── Strip RAG knowledge_base prefix from user messages ───────────────────
+  function stripRagPrefix(text) {{
+    if (!text) return text;
+    return text.replace(/^<knowledge_base>[\s\S]*?<\/knowledge_base>\s*Use the knowledge above if relevant to answer:\s*/i, '').trim();
   }}
 
   // ── Strip raw tool-call text DeepSeek occasionally emits ─────────────────
@@ -1300,6 +1541,8 @@ def chat_ui():
         document.getElementById('cMaxIter').value    = d.MAX_ITERATIONS    || '15';
         document.getElementById('cMutations').checked = d.ALLOW_MUTATIONS === 'true';
         document.getElementById('cGhToken').value    = d.GITHUB_TOKEN      || '';
+        document.getElementById('cGhRepo').value     = d.GITHUB_REPO       || '';
+        document.getElementById('cGhBranch').value   = d.GITHUB_BRANCH     || '';
         document.getElementById('cGitName').value    = d.GIT_USER_NAME     || '';
         document.getElementById('cGitEmail').value   = d.GIT_USER_EMAIL    || '';
       }})
@@ -1324,6 +1567,8 @@ def chat_ui():
       MAX_ITERATIONS:    document.getElementById('cMaxIter').value,
       ALLOW_MUTATIONS:   document.getElementById('cMutations').checked ? 'true' : 'false',
       GITHUB_TOKEN:      document.getElementById('cGhToken').value,
+      GITHUB_REPO:       document.getElementById('cGhRepo').value.trim(),
+      GITHUB_BRANCH:     document.getElementById('cGhBranch').value.trim(),
       GIT_USER_NAME:     document.getElementById('cGitName').value.trim(),
       GIT_USER_EMAIL:    document.getElementById('cGitEmail').value.trim(),
     }};
@@ -1357,11 +1602,92 @@ def chat_ui():
     window.addEventListener('DOMContentLoaded', () => openSetupDB());
   }}
 
+  // ── Project switcher ───────────────────────────────────────────────────────
+  let _projList = [];
+
+  async function loadProjects() {{
+    try {{
+      const res = await fetch('/projects');
+      if (!res.ok) return;
+      const data = await res.json();
+      _projList = data.projects || [];
+      renderProjDD();
+      const active = _projList.find(p => p.active);
+      if (active) document.getElementById('projBtnName').textContent = active.name;
+    }} catch(e) {{}}
+  }}
+
+  function renderProjDD() {{
+    const dd = document.getElementById('projDD');
+    if (!dd) return;
+    let html = '';
+    _projList.forEach(p => {{
+      const isActive = p.active;
+      html += `<div class="proj-dd-item${{isActive ? ' active' : ''}}" onclick="switchProj('${{escHtml(p.name)}}')">
+        <span style="font-size:.7rem">${{isActive ? '✓' : ''}}</span>
+        <span class="proj-dd-item-name">${{escHtml(p.name)}}</span>
+        <span class="proj-dd-item-name" style="color:#9ca3af;font-size:.7rem;font-weight:400">${{escHtml(p.odoo_db || '')}}</span>
+        ${{!isActive ? `<span class="proj-dd-del" onclick="event.stopPropagation();deleteProj('${{escHtml(p.name)}}')" title="Remove">✕</span>` : ''}}
+      </div>`;
+    }});
+    html += `<div class="proj-dd-add" onclick="closeProjDD();openSetupDB()">＋ Add New Project</div>`;
+    dd.innerHTML = html;
+  }}
+
+  function toggleProjDD() {{
+    const dd = document.getElementById('projDD');
+    const ch = document.getElementById('projChevron');
+    dd.classList.toggle('open');
+    ch.classList.toggle('open');
+    if (dd.classList.contains('open')) renderProjDD();
+  }}
+
+  function closeProjDD() {{
+    document.getElementById('projDD').classList.remove('open');
+    document.getElementById('projChevron').classList.remove('open');
+  }}
+
+  async function switchProj(name) {{
+    closeProjDD();
+    try {{
+      const res = await fetch('/projects/switch', {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{name}})
+      }});
+      const data = await res.json();
+      if (data.ok) window.location.reload();
+      else alert('Failed to switch: ' + (data.error || 'Unknown error'));
+    }} catch(e) {{ alert('Network error: ' + e.message); }}
+  }}
+
+  async function deleteProj(name) {{
+    if (!confirm(`Remove project "${{name}}"?`)) return;
+    try {{
+      await fetch('/projects/delete', {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{name}})
+      }});
+      await loadProjects();
+    }} catch(e) {{}}
+  }}
+
+  // Close dropdown on outside click
+  document.addEventListener('click', e => {{
+    const wrap = document.getElementById('projWrap');
+    if (wrap && !wrap.contains(e.target)) closeProjDD();
+  }});
+
+  if (_isLoggedIn) {{ loadProjects(); loadSessionHistory(); }}
+
   // ── Setup DB Modal ─────────────────────────────────────────────────────────
   function openSetupDB() {{
     document.getElementById('setupOverlay').classList.add('open');
     setMsgSDB('setupMsg1', '', '');
     setMsgSDB('setupMsg2', '', '');
+    setMsgSDB('setupMsg3', '', '');
+    document.getElementById('sProjName').value = '';
     showSetupStep(1);
   }}
 
@@ -1372,6 +1698,7 @@ def chat_ui():
   function showSetupStep(n) {{
     document.getElementById('setupStep1').classList.toggle('active', n === 1);
     document.getElementById('setupStep2').classList.toggle('active', n === 2);
+    document.getElementById('setupStep3').classList.toggle('active', n === 3);
   }}
 
   function setMsgSDB(id, type, text) {{
@@ -1431,16 +1758,75 @@ def chat_ui():
       }});
       const data = await res.json();
       if (data.ok) {{
-        setMsgSDB('setupMsg2', 'ok', '✓ Signed in — refreshing…');
-        setTimeout(() => window.location.reload(), 700);
+        setMsgSDB('setupMsg2', 'ok', '✓ Signed in successfully!');
+        const projName = document.getElementById('sProjName').value.trim() || db;
+        await fetch('/projects/save', {{
+          method: 'POST',
+          headers: {{'Content-Type': 'application/json'}},
+          body: JSON.stringify({{name: projName}})
+        }});
+        setTimeout(() => {{
+          setMsgSDB('setupMsg3', '', '');
+          document.getElementById('sGhToken').value = '';
+          document.getElementById('sGhRepo').value = '';
+          document.getElementById('sGhBranch').value = '';
+          document.getElementById('sGitName').value = '';
+          document.getElementById('sGitEmail').value = '';
+          showSetupStep(3);
+          setTimeout(() => document.getElementById('sGhToken').focus(), 80);
+        }}, 600);
       }} else {{
         setMsgSDB('setupMsg2', 'err', '⚠ ' + (data.error || 'Login failed'));
-        btn.disabled = false; btn.textContent = 'Sign In';
+        btn.disabled = false; btn.textContent = 'Sign In →';
       }}
     }} catch(e) {{
       setMsgSDB('setupMsg2', 'err', '⚠ Network error: ' + e.message);
-      btn.disabled = false; btn.textContent = 'Sign In';
+      btn.disabled = false; btn.textContent = 'Sign In →';
     }}
+  }}
+
+  async function saveGithubSetup() {{
+    const token  = document.getElementById('sGhToken').value.trim();
+    const repo   = document.getElementById('sGhRepo').value.trim();
+    const branch = document.getElementById('sGhBranch').value.trim();
+    const name   = document.getElementById('sGitName').value.trim();
+    const email  = document.getElementById('sGitEmail').value.trim();
+    const btn    = document.getElementById('setupGhBtn');
+    setMsgSDB('setupMsg3', '', '');
+    if (!token && !repo && !name && !email) {{ skipGithubSetup(); return; }}
+    if (repo && !repo.includes('/')) {{
+      setMsgSDB('setupMsg3', 'err', '⚠ Repository must be in format: owner/repo-name');
+      return;
+    }}
+    btn.disabled = true; btn.textContent = 'Saving…';
+    try {{
+      const res  = await fetch('/setup/github', {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{
+          GITHUB_TOKEN:   token  || undefined,
+          GITHUB_REPO:    repo   || undefined,
+          GITHUB_BRANCH:  branch || undefined,
+          GIT_USER_NAME:  name   || undefined,
+          GIT_USER_EMAIL: email  || undefined,
+        }})
+      }});
+      const data = await res.json();
+      if (data.error) {{
+        setMsgSDB('setupMsg3', 'err', '⚠ ' + data.error);
+        btn.disabled = false; btn.textContent = 'Save & Finish';
+      }} else {{
+        setMsgSDB('setupMsg3', 'ok', '✓ GitHub config saved — loading…');
+        setTimeout(() => window.location.reload(), 800);
+      }}
+    }} catch(e) {{
+      setMsgSDB('setupMsg3', 'err', '⚠ Network error: ' + e.message);
+      btn.disabled = false; btn.textContent = 'Save & Finish';
+    }}
+  }}
+
+  function skipGithubSetup() {{
+    window.location.reload();
   }}
 </script>
 
@@ -1488,10 +1874,14 @@ def chat_ui():
         </div>
       </div>
 
-      <div style="display:none">
+      <div>
         <div class="cfg-sec">🐙 GitHub / Git</div>
         <div class="cfg-row"><label>GitHub Token</label>
           <input id="cGhToken" type="password" placeholder="ghp_… (leave *** to keep current)" autocomplete="off"/></div>
+        <div class="cfg-row"><label>Repository <span style="color:#9ca3af;font-weight:400">(owner/repo-name)</span></label>
+          <input id="cGhRepo" type="text" placeholder="e.g. RishabhRajHRMS/Protein-Carb_uat"/></div>
+        <div class="cfg-row"><label>Branch</label>
+          <input id="cGhBranch" type="text" placeholder="main"/></div>
         <div class="cfg-row"><label>Git User Name</label>
           <input id="cGitName" type="text" placeholder="RishabhRajHRMS"/></div>
         <div class="cfg-row"><label>Git Email</label>
@@ -1519,6 +1909,10 @@ def chat_ui():
       </div>
       <div class="sdb-body">
         <div id="setupMsg1" class="sdb-msg"></div>
+        <div class="sdb-field">
+          <label>Project Name <span style="color:#555;font-weight:400">(optional label)</span></label>
+          <input id="sProjName" type="text" placeholder="e.g. Protein Carb UAT" autocomplete="off"/>
+        </div>
         <div class="sdb-field">
           <label>Odoo URL <span style="color:#555;font-weight:400">*</span></label>
           <input id="sUrl" type="url" placeholder="https://your-odoo-instance.com" autocomplete="off"/>
@@ -1553,7 +1947,42 @@ def chat_ui():
         </div>
         <div class="sdb-actions">
           <button class="sdb-btn-back" onclick="showSetupStep(1)">← Back</button>
-          <button class="sdb-btn-primary" id="setupLoginBtn" onclick="submitSetupLogin()">Sign In</button>
+          <button class="sdb-btn-primary" id="setupLoginBtn" onclick="submitSetupLogin()">Sign In →</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Step 3: GitHub / Git (optional) -->
+    <div class="sdb-step" id="setupStep3">
+      <div class="sdb-head">
+        <div class="sdb-title">🐙 GitHub / Git</div>
+        <div class="sdb-sub">Optional — configure GitHub access for AI-assisted code changes.</div>
+      </div>
+      <div class="sdb-body">
+        <div id="setupMsg3" class="sdb-msg"></div>
+        <div class="sdb-field">
+          <label>GitHub Token</label>
+          <input id="sGhToken" type="password" placeholder="ghp_… personal access token" autocomplete="off"/>
+        </div>
+        <div class="sdb-field">
+          <label>Repository <span style="color:#555;font-weight:400">(owner/repo-name)</span></label>
+          <input id="sGhRepo" type="text" placeholder="e.g. RishabhRajHRMS/Protein-Carb_uat" autocomplete="off"/>
+        </div>
+        <div class="sdb-field">
+          <label>Branch</label>
+          <input id="sGhBranch" type="text" placeholder="main" autocomplete="off"/>
+        </div>
+        <div class="sdb-field">
+          <label>Git User Name</label>
+          <input id="sGitName" type="text" placeholder="YourGitHubUsername"/>
+        </div>
+        <div class="sdb-field">
+          <label>Git Email</label>
+          <input id="sGitEmail" type="email" placeholder="you@example.com"/>
+        </div>
+        <div class="sdb-actions">
+          <button class="sdb-btn-back" onclick="skipGithubSetup()" style="flex:0.6">Skip</button>
+          <button class="sdb-btn-primary" id="setupGhBtn" onclick="saveGithubSetup()">Save &amp; Finish</button>
         </div>
       </div>
     </div>
@@ -1704,6 +2133,32 @@ def chat_session():
     import json as _json
     resp_body = _json.dumps(result, default=str, ensure_ascii=False)
     return Response(resp_body, content_type="application/json; charset=utf-8")
+
+
+import re as _re
+_RAG_PREFIX_RE = _re.compile(
+    r"^<knowledge_base>.*?</knowledge_base>\s*Use the knowledge above if relevant to answer:\s*",
+    _re.DOTALL,
+)
+
+def _strip_rag_prefix(content):
+    if isinstance(content, str):
+        return _RAG_PREFIX_RE.sub("", content).strip()
+    return content
+
+
+@app.get("/chat/session/<session_id>")
+@login_required
+def get_session_messages(session_id: str):
+    """Return stored messages for a session (for reloading chat history in the UI)."""
+    messages = _sessions.get(session_id, [])
+    visible = []
+    for m in messages:
+        if m.get("role") not in ("user", "assistant"):
+            continue
+        content = _strip_rag_prefix(m.get("content", ""))
+        visible.append({"role": m["role"], "content": content})
+    return jsonify({"session_id": session_id, "messages": visible, "found": bool(messages)})
 
 
 @app.delete("/chat/session/<session_id>")

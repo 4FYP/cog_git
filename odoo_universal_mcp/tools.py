@@ -527,8 +527,8 @@ def _dispatch(name, args, client, allow_mutations, blocked):
     if name == "dev_read_file":     return _dev_read_file(args)
     if name == "dev_write_file":    _mut(allow_mutations); return _dev_write_file(args)
     if name == "dev_patch_file":    _mut(allow_mutations); return _dev_patch_file(args)
-    if name == "dev_upgrade_module": _mut(allow_mutations); return _dev_upgrade_module(args)
-    if name == "dev_set_config":    return _dev_set_config(args)
+    if name == "dev_upgrade_module": _mut(allow_mutations); return _dev_upgrade_module(args, client)
+    if name == "dev_set_config":    return _dev_set_config(args, client)
     # Git / GitHub
     if name == "git_setup":         return _git_setup(args)
     if name == "git_init_repo":     return _git_init_repo(args)
@@ -1340,37 +1340,39 @@ def _dev_patch_file(args):
     }
 
 
-def _dev_upgrade_module(args):
+def _dev_upgrade_module(args, client=None):
     """Upgrade via XML-RPC on the live Odoo instance (fast, no CLI dependency issues)."""
     import xmlrpc.client
     from .config import cfg
 
-    module   = args["module_name"].strip()
-    database = (args.get("database") or cfg.odoo_db or "").strip()
+    module = args["module_name"].strip()
+    # Use session client values (project-aware); fall back to cfg for legacy callers
+    odoo_url  = (client.url      if client else cfg.odoo_url).rstrip("/")
+    odoo_user = (client.username if client else cfg.odoo_user)
+    odoo_pass = (client.password if client else cfg.odoo_password)
+    database  = (args.get("database") or (client.db if client else cfg.odoo_db) or "").strip()
 
     if not module:
         return {"error": "module_name is required."}
     if not database:
-        return {"error": "Database name is required. Set ODOO_DB in .env."}
-    if not cfg.odoo_url:
-        return {"error": "ODOO_URL is not set in .env."}
+        return {"error": "Database name is required."}
+    if not odoo_url:
+        return {"error": "ODOO_URL is not configured."}
 
     try:
-        common = xmlrpc.client.ServerProxy(f"{cfg.odoo_url}/xmlrpc/2/common",
-                                           allow_none=True)
-        uid = common.authenticate(database, cfg.odoo_user, cfg.odoo_password, {})
+        common = xmlrpc.client.ServerProxy(f"{odoo_url}/xmlrpc/2/common", allow_none=True)
+        uid = common.authenticate(database, odoo_user, odoo_pass, {})
         if not uid:
-            return {"error": f"Odoo authentication failed for user '{cfg.odoo_user}' on db '{database}'."}
+            return {"error": f"Odoo authentication failed for user '{odoo_user}' on db '{database}'."}
 
-        models = xmlrpc.client.ServerProxy(f"{cfg.odoo_url}/xmlrpc/2/object",
-                                           allow_none=True)
-        ids = models.execute_kw(database, uid, cfg.odoo_password,
+        models = xmlrpc.client.ServerProxy(f"{odoo_url}/xmlrpc/2/object", allow_none=True)
+        ids = models.execute_kw(database, uid, odoo_pass,
                                 "ir.module.module", "search",
                                 [[["name", "=", module]]])
         if not ids:
             return {"error": f"Module '{module}' not found in database '{database}'."}
 
-        state_info = models.execute_kw(database, uid, cfg.odoo_password,
+        state_info = models.execute_kw(database, uid, odoo_pass,
                                        "ir.module.module", "read",
                                        [ids], {"fields": ["name", "state"]})
         state = state_info[0]["state"] if state_info else "unknown"
@@ -1381,7 +1383,7 @@ def _dev_upgrade_module(args):
                          "Only installed modules can be upgraded."
             }
 
-        models.execute_kw(database, uid, cfg.odoo_password,
+        models.execute_kw(database, uid, odoo_pass,
                           "ir.module.module", "button_immediate_upgrade", [ids])
 
         return {
@@ -1396,7 +1398,7 @@ def _dev_upgrade_module(args):
         return {"error": f"Upgrade failed: {e}"}
 
 
-def _dev_set_config(args):
+def _dev_set_config(args, client=None):
     import os
     from .config import cfg
 
@@ -1418,11 +1420,15 @@ def _dev_set_config(args):
         updated[env_key] = val
 
     if not updated:
+        # Use session client values (project-aware) rather than global cfg
+        active_db  = client.db       if client else cfg.odoo_db
+        active_url = client.url      if client else cfg.odoo_url
         current = {
+            "ODOO_URL":         active_url,
+            "ODOO_DB":          active_db,
             "ODOO_ADDONS_PATH": cfg.odoo_addons_path,
             "ODOO_BIN":         cfg.odoo_bin,
             "ODOO_PYTHON":      cfg.odoo_python,
-            "ODOO_DB":          cfg.odoo_db,
         }
         return {"message": "No values provided. Current dev config:", "current": current}
 
