@@ -256,12 +256,12 @@ _SETUP_HTML = """<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
-  <title>CognitiveForce_AI — Connect to Odoo</title>
+  <title>Cognitive_AI — Connect to Odoo</title>
   <style>{css}</style>
 </head>
 <body>
   <div class="card">
-    <div class="logo"><img src="{logo_url}" alt="CognitiveForce_AI"></div>
+    <div class="logo"><img src="{logo_url}" alt="Cognitive_AI"></div>
     <div class="step-badge">
       <div class="step active"></div>
       <div class="step"></div>
@@ -286,12 +286,12 @@ _LOGIN_HTML = """<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
-  <title>CognitiveForce_AI — Sign In</title>
+  <title>Cognitive_AI — Sign In</title>
   <style>{css}</style>
 </head>
 <body>
   <div class="card">
-    <div class="logo"><img src="{logo_url}" alt="CognitiveForce_AI"></div>
+    <div class="logo"><img src="{logo_url}" alt="Cognitive_AI"></div>
     <div class="step-badge">
       <div class="step done"></div>
       <div class="step active"></div>
@@ -866,7 +866,7 @@ def sessions_delete(session_id: str):
 
 @app.get("/chat")
 def chat_ui():
-    """Browser chat UI — accessible unauthenticated; shows Setup DB modal when not logged in."""
+    """Browser chat UI — accessible unauthenticated; shows New Project modal when not logged in."""
     is_logged_in  = bool(session.get("username"))
     is_admin      = session.get("role") == "admin"
     username      = session.get("username", "")
@@ -889,21 +889,22 @@ def chat_ui():
 
     if not is_logged_in:
         _welcome_html = (
-            '<div class="wlc-icon"><img src="/logo.gif" alt="CognitiveForce_AI"></div>'
+            '<div class="wlc-icon"><img src="/logo.gif" alt="Cognitive_AI"></div>'
             '<h2 style="color:#6366f1">Connect to Odoo</h2>'
             '<p>Enter your Odoo server details and credentials to start chatting.</p>'
             '<div class="wlc-chips">'
             '<button class="wlc-chip" style="background:#ede9fe;border-color:#c4b5fd;color:#4338ca;font-weight:600" onclick="openSetupDB()">🔌 Connect Now</button>'
             '</div>'
         )
-        _input_placeholder = "Connect to Odoo first — click ⚙ Setup DB above…"
+        _input_placeholder = "Connect to Odoo first — click ⚙ New Project above…"
         _input_disabled    = "disabled"
-        _input_hint        = 'Click <strong>⚙ Setup DB</strong> in the top bar to connect to Odoo'
+        _input_hint        = 'Click <strong>⚙ New Project</strong> in the top bar to connect to Odoo'
     else:
         _welcome_html = (
-            '<div class="wlc-icon"><img src="/logo.gif" alt="CognitiveForce_AI"></div>'
-            '<h2>What can I help with?</h2>'
-            '<p>Ask anything about your Odoo data — search records, run reports, or operate Odoo using natural language.</p>'
+            '<div class="wlc-icon"><img src="/logo.gif" alt="Cognitive_AI"></div>'
+            '<h2>Your Odoo Assistant, Ask Queries ?</h2>'
+            '<p>Start a conversation by typing a message below</p>'
+            '<p style="margin-top:.4rem">I can help you to explore Odoo Modules, Reports and your daily tasks.</p>'
             ''
         )
         _input_placeholder = "Ask anything about your Odoo data…"
@@ -914,7 +915,7 @@ def chat_ui():
 <html>
 <head>
   <meta charset="utf-8">
-  <title>CognitiveForce_AI – Odoo Assistant</title>
+  <title>Cognitive_AI – Odoo Assistant</title>
   <style>
     *{{box-sizing:border-box;margin:0;padding:0}}
     body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;background:#fff;color:#1a1a1a;height:100vh;display:flex;overflow:hidden}}
@@ -986,7 +987,7 @@ def chat_ui():
     .msg-row.assistant,.msg-row.error{{align-self:flex-start}}
     .msg-av{{width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:.75rem;flex-shrink:0;margin-top:2px}}
     .msg-av.user-av{{background:#e5e7eb;color:#555;font-weight:700;font-size:.7rem}}
-    .msg-av.ai-av{{background:linear-gradient(135deg,#6366f1,#8b5cf6);font-size:.85rem}}
+    .msg-av.ai-av{{background:linear-gradient(135deg,#6366f1,#8b5cf6);font-size:.6rem;font-weight:700;color:#fff;letter-spacing:.02em}}
     .msg-body{{display:flex;flex-direction:column;gap:.25rem;max-width:calc(100% - 36px)}}
     .msg-bubble{{padding:.65rem .9rem;border-radius:12px;line-height:1.6;white-space:pre-wrap;word-break:break-word;font-size:.88rem}}
     .msg-row.user .msg-bubble{{background:#6366f1;border:none;color:#fff;border-radius:12px 12px 2px 12px}}
@@ -1051,7 +1052,7 @@ def chat_ui():
     .cfg-ok{{background:#f0fdf4;border:1px solid #bbf7d0;color:#16a34a;border-radius:6px;padding:.4rem .8rem;font-size:.78rem;margin:.4rem 1.2rem 0}}
     .cfg-err{{background:#fef2f2;border:1px solid #fecaca;color:#dc2626;border-radius:6px;padding:.4rem .8rem;font-size:.78rem;margin:.4rem 1.2rem 0}}
 
-    /* ── Setup DB modal ── */
+    /* ── New Project modal ── */
     .sdb-overlay{{display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:2000;align-items:center;justify-content:center}}
     .sdb-overlay.open{{display:flex}}
     .sdb-modal{{background:#111;border-radius:16px;width:520px;max-width:calc(100vw - 2rem);max-height:calc(100vh - 3rem);overflow-y:auto;box-shadow:0 32px 80px rgba(0,0,0,.7);position:relative}}
@@ -1106,9 +1107,8 @@ def chat_ui():
   <!-- ── Sidebar ─────────────────────────────────────────────────────── -->
   <aside id="sidebar">
     <div class="sb-brand">
-      <div class="sb-logo"><img src="/logo.gif" alt="CognitiveForce_AI"></div>
       <div>
-        <div class="sb-brand-name">CognitiveForce_AI</div>
+        <div class="sb-brand-name">Cognitive_AI</div>
       </div>
     </div>
 
@@ -1146,7 +1146,7 @@ def chat_ui():
       <button class="tb-ham" onclick="toggleSidebar()" title="Toggle sidebar">☰</button>
       <span id="tb-title">New Chat</span>
       <span class="tb-badge" id="tb-msgcount" style="display:none">0 msgs</span>
-      <button class="tb-setup" onclick="openSetupDB()">{'🔌 Connect to Odoo' if not is_logged_in else '⚙ Setup DB'}</button>
+      <button class="tb-setup" onclick="openSetupDB()">{'🔌 Connect to Odoo' if not is_logged_in else '⚙ New Project'}</button>
     </div>
 
     <div id="messages">
@@ -1483,7 +1483,7 @@ def chat_ui():
 
     const av = document.createElement('div');
     av.className = 'msg-av ' + (role === 'user' ? 'user-av' : 'ai-av');
-    av.textContent = role === 'user' ? '{initials}' : '🤖';
+    av.textContent = role === 'user' ? '{initials}' : 'AI';
 
     const body   = document.createElement('div');
     body.className = 'msg-body';
@@ -1554,7 +1554,7 @@ def chat_ui():
     row.className = 'msg-row assistant';
     const av = document.createElement('div');
     av.className = 'msg-av ai-av';
-    av.textContent = '🤖';
+    av.textContent = 'AI';
     const body = document.createElement('div');
     body.className = 'msg-body';
     const bubble = document.createElement('div');
@@ -1580,9 +1580,10 @@ def chat_ui():
     const welcome = document.createElement('div');
     welcome.id = 'welcome';
     welcome.innerHTML = `
-      <div class="wlc-icon"><img src="/logo.gif" alt="CognitiveForce_AI"></div>
-      <h2>What can I help with?</h2>
-      <p>Ask anything about your Odoo data — search records, run reports, or operate Odoo using natural language.</p>
+      <div class="wlc-icon"><img src="/logo.gif" alt="Cognitive_AI"></div>
+      <h2>Your Odoo Assistant, Ask Queries ?</h2>
+      <p>Start a conversation by typing a message below</p>
+      <p style="margin-top:.4rem">I can help you to explore Odoo Modules, Reports and your daily tasks.</p>
       `;
     msgs.appendChild(welcome);
   }}
@@ -1667,7 +1668,7 @@ def chat_ui():
 
   document.addEventListener('keydown', e => {{ if (e.key === 'Escape') {{ closeConfig(); closeSetupDB(); }} }});
 
-  // Auto-open Setup DB modal when not connected
+  // Auto-open New Project modal when not connected
   const _isLoggedIn = {'false' if not is_logged_in else 'true'};
   if (!_isLoggedIn) {{
     window.addEventListener('DOMContentLoaded', () => openSetupDB());
@@ -1752,7 +1753,7 @@ def chat_ui():
 
   if (_isLoggedIn) {{ loadProjects(); loadSessionHistory(); }}
 
-  // ── Setup DB Modal ─────────────────────────────────────────────────────────
+  // ── New Project Modal ─────────────────────────────────────────────────────────
   function openSetupDB() {{
     document.getElementById('setupOverlay').classList.add('open');
     setMsgSDB('setupMsg1', '', '');
@@ -1967,7 +1968,7 @@ def chat_ui():
   </div>
 </div>
 
-<!-- ── Setup DB Modal ───────────────────────────────────────────────────── -->
+<!-- ── New Project Modal ───────────────────────────────────────────────────── -->
 <div class="sdb-overlay" id="setupOverlay" onclick="if(event.target===this)closeSetupDB()">
   <div class="sdb-modal">
     <button class="sdb-close" onclick="closeSetupDB()">✕</button>
@@ -2368,7 +2369,7 @@ def rag_ui():
 <html>
 <head>
   <meta charset="utf-8">
-  <title>CognitiveForce_AI – Knowledge Base</title>
+  <title>Cognitive_AI – Knowledge Base</title>
   <style>
     *{box-sizing:border-box;margin:0;padding:0}
     body{font-family:system-ui,sans-serif;background:#f9f9fb;color:#1a1a1a;padding:2rem}
