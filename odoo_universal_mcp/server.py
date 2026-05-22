@@ -1146,7 +1146,7 @@ def chat_ui():
       <button class="tb-ham" onclick="toggleSidebar()" title="Toggle sidebar">☰</button>
       <span id="tb-title">New Chat</span>
       <span class="tb-badge" id="tb-msgcount" style="display:none">0 msgs</span>
-      <button class="tb-setup" onclick="openSetupDB()">{'🔌 Connect to Odoo' if not is_logged_in else '⚙ New Project'}</button>
+      <button class="tb-setup" onclick="openSetupDB()">{'🔌 Connect to Odoo' if not is_logged_in else '+ New Project'}</button>
     </div>
 
     <div id="messages">
