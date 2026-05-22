@@ -71,8 +71,72 @@ _odoo_pool: dict[str, tuple] = {}
 _pool_lock  = threading.Lock()
 _POOL_TTL   = 1800   # seconds idle before eviction (30 min)
 
-# In-memory session store: {session_id: [messages]}
-_sessions: dict[str, list] = {}
+# Persistent session store: {session_id: [messages]}
+# Backed by individual JSON files in sessions_data/ so messages survive restarts
+_SESSIONS_DIR = Path(__file__).parent / "sessions_data"
+_SESSIONS_DIR.mkdir(exist_ok=True)
+_sessions_lock = threading.Lock()
+
+
+def _session_path(sid: str) -> Path:
+    return _SESSIONS_DIR / f"{sid}.json"
+
+
+def _load_session(sid: str) -> list:
+    p = _session_path(sid)
+    if p.exists():
+        try:
+            return json.loads(p.read_text())
+        except Exception:
+            return []
+    return []
+
+
+def _save_session(sid: str, messages: list):
+    try:
+        _session_path(sid).write_text(json.dumps(messages, ensure_ascii=False))
+    except Exception as e:
+        _log.warning("Failed to persist session %s: %s", sid, e)
+
+
+class _SessionStore:
+    """Dict-like store that persists messages to disk automatically."""
+
+    def __getitem__(self, sid):
+        with _sessions_lock:
+            return _load_session(sid)
+
+    def __setitem__(self, sid, messages):
+        with _sessions_lock:
+            _save_session(sid, messages)
+
+    def get(self, sid, default=None):
+        p = _session_path(sid)
+        if p.exists():
+            return _load_session(sid)
+        return default
+
+    def setdefault(self, sid, default):
+        p = _session_path(sid)
+        if p.exists():
+            return _load_session(sid)
+        with _sessions_lock:
+            _save_session(sid, default)
+        return default
+
+    def pop(self, sid, *args):
+        p = _session_path(sid)
+        if p.exists():
+            data = _load_session(sid)
+            p.unlink(missing_ok=True)
+            return data
+        return args[0] if args else None
+
+    def __contains__(self, sid):
+        return _session_path(sid).exists()
+
+
+_sessions = _SessionStore()
 
 
 def get_odoo() -> OdooClient:
@@ -2061,7 +2125,7 @@ def chat_session():
     if not message:
         return jsonify({"error": "message is required"}), 400
 
-    history = _sessions.setdefault(session_id, [])
+    history = _load_session(session_id)   # load from disk (empty list if new)
 
     if image_b64:
         # deepseek-chat is text-only; note the image but only pass the text
@@ -2108,6 +2172,7 @@ def chat_session():
         return jsonify({"error": str(e)}), 500
 
     history.append({"role": "assistant", "content": result["content"]})
+    _save_session(session_id, history)   # persist to disk
 
     tool_calls = result.get("tool_calls_made") or []
 
@@ -2151,7 +2216,7 @@ def _strip_rag_prefix(content):
 @login_required
 def get_session_messages(session_id: str):
     """Return stored messages for a session (for reloading chat history in the UI)."""
-    messages = _sessions.get(session_id, [])
+    messages = _load_session(session_id)
     visible = []
     for m in messages:
         if m.get("role") not in ("user", "assistant"):
@@ -2164,7 +2229,7 @@ def get_session_messages(session_id: str):
 @app.delete("/chat/session/<session_id>")
 @login_required
 def clear_session(session_id: str):
-    _sessions.pop(session_id, None)
+    _session_path(session_id).unlink(missing_ok=True)
     return jsonify({"session_id": session_id, "cleared": True})
 
 
