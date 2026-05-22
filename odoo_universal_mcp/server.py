@@ -256,12 +256,12 @@ _SETUP_HTML = """<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Cognitive_AI — Connect to Odoo</title>
+  <title>Cognitive AI — Connect to Odoo</title>
   <style>{css}</style>
 </head>
 <body>
   <div class="card">
-    <div class="logo"><img src="{logo_url}" alt="Cognitive_AI"></div>
+    <div class="logo"><img src="{logo_url}" alt="Cognitive AI"></div>
     <div class="step-badge">
       <div class="step active"></div>
       <div class="step"></div>
@@ -286,12 +286,12 @@ _LOGIN_HTML = """<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Cognitive_AI — Sign In</title>
+  <title>Cognitive AI — Sign In</title>
   <style>{css}</style>
 </head>
 <body>
   <div class="card">
-    <div class="logo"><img src="{logo_url}" alt="Cognitive_AI"></div>
+    <div class="logo"><img src="{logo_url}" alt="Cognitive AI"></div>
     <div class="step-badge">
       <div class="step done"></div>
       <div class="step active"></div>
@@ -889,7 +889,7 @@ def chat_ui():
 
     if not is_logged_in:
         _welcome_html = (
-            '<div class="wlc-icon"><img src="/logo.gif" alt="Cognitive_AI"></div>'
+            '<div class="wlc-icon"><img src="/logo.gif" alt="Cognitive AI"></div>'
             '<h2 style="color:#6366f1">Connect to Odoo</h2>'
             '<p>Enter your Odoo server details and credentials to start chatting.</p>'
             '<div class="wlc-chips">'
@@ -901,7 +901,7 @@ def chat_ui():
         _input_hint        = 'Click <strong>⚙ New Project</strong> in the top bar to connect to Odoo'
     else:
         _welcome_html = (
-            '<div class="wlc-icon"><img src="/logo.gif" alt="Cognitive_AI"></div>'
+            '<div class="wlc-icon"><img src="/logo.gif" alt="Cognitive AI"></div>'
             '<h2>Your Odoo Assistant, Ask Queries ?</h2>'
             '<p>Start a conversation by typing a message below</p>'
             '<p style="margin-top:.4rem">I can help you to explore Odoo Modules, Reports and your daily tasks.</p>'
@@ -915,7 +915,7 @@ def chat_ui():
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Cognitive_AI – Odoo Assistant</title>
+  <title>Cognitive AI – Odoo Assistant</title>
   <style>
     *{{box-sizing:border-box;margin:0;padding:0}}
     body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;background:#fff;color:#1a1a1a;height:100vh;display:flex;overflow:hidden}}
@@ -1108,7 +1108,7 @@ def chat_ui():
   <aside id="sidebar">
     <div class="sb-brand">
       <div>
-        <div class="sb-brand-name">Cognitive_AI</div>
+        <div class="sb-brand-name">Cognitive AI</div>
       </div>
     </div>
 
@@ -1144,7 +1144,7 @@ def chat_ui():
   <div id="main">
     <div id="topbar">
       <button class="tb-ham" onclick="toggleSidebar()" title="Toggle sidebar">☰</button>
-      <span id="tb-title">New Chat</span>
+      <span id="tb-title"></span>
       <span class="tb-badge" id="tb-msgcount" style="display:none">0 msgs</span>
       <button class="tb-setup" onclick="openSetupDB()">{'🔌 Connect to Odoo' if not is_logged_in else '+ New Project'}</button>
     </div>
@@ -1572,7 +1572,7 @@ def chat_ui():
     sessionId = null;
     msgCount  = 0;
     clearFile();
-    document.getElementById('tb-title').textContent = 'New Chat';
+    document.getElementById('tb-title').textContent = '';
     updateMsgCount(0);
     setActiveHistoryItem(null);
     const msgs = document.getElementById('messages');
@@ -1580,7 +1580,7 @@ def chat_ui():
     const welcome = document.createElement('div');
     welcome.id = 'welcome';
     welcome.innerHTML = `
-      <div class="wlc-icon"><img src="/logo.gif" alt="Cognitive_AI"></div>
+      <div class="wlc-icon"><img src="/logo.gif" alt="Cognitive AI"></div>
       <h2>Your Odoo Assistant, Ask Queries ?</h2>
       <p>Start a conversation by typing a message below</p>
       <p style="margin-top:.4rem">I can help you to explore Odoo Modules, Reports and your daily tasks.</p>
@@ -2369,7 +2369,7 @@ def rag_ui():
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Cognitive_AI – Knowledge Base</title>
+  <title>Cognitive AI – Knowledge Base</title>
   <style>
     *{box-sizing:border-box;margin:0;padding:0}
     body{font-family:system-ui,sans-serif;background:#f9f9fb;color:#1a1a1a;padding:2rem}
