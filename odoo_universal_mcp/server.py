@@ -40,6 +40,7 @@ from datetime import datetime
 from pathlib import Path
 
 from flask import Flask, request, jsonify, Response, session, redirect, url_for
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from .config import cfg
 from .odoo_client import OdooClient
@@ -64,6 +65,12 @@ _log = logging.getLogger("odoo_mcp")
 app = Flask(__name__)
 app.json.ensure_ascii = False
 app.secret_key = cfg.secret_key
+# Trust one level of reverse-proxy headers (nginx → Flask over HTTP)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+# Keep sessions alive for 30 days and work correctly behind HTTPS proxy
+app.config["PERMANENT_SESSION_LIFETIME"] = 60 * 60 * 24 * 30  # 30 days
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
 # ── Per-session OdooClient pool ────────────────────────────────────────────────
 # Key: "{url}|{db}|{username}"  →  (OdooClient, last_used_timestamp)

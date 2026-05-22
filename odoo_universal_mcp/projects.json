@@ -9,7 +9,7 @@
       "github_repo": "cognitiveforce/Proptech-18",
       "github_branch": "main",
       "created_at": "2026-05-22T05:35:55.592479",
-      "active": false
+      "active": true
     },
     {
       "name": "Protein Carbs",
@@ -20,7 +20,7 @@
       "github_repo": "cognitiveforce/Proptech-18",
       "github_branch": "main",
       "created_at": "2026-05-22T05:41:51.221548",
-      "active": true
+      "active": false
     }
   ]
 }

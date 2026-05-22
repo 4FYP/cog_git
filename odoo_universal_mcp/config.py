@@ -21,6 +21,17 @@ def _bool(key, default=True):
     return os.getenv(key, str(default)).lower() in ("1", "true", "yes")
 
 
+def _stable_secret_key() -> str:
+    """Generate a secret key once and persist it to disk so restarts don't invalidate sessions."""
+    _key_file = Path(__file__).parent / ".secret_key"
+    if _key_file.exists():
+        return _key_file.read_text().strip()
+    import secrets
+    key = secrets.token_hex(32)
+    _key_file.write_text(key)
+    return key
+
+
 def _list(key, default=""):
     raw = os.getenv(key, default)
     return [x.strip() for x in raw.split(",") if x.strip()]
@@ -126,7 +137,7 @@ class Config:
 
     # ── Auth / Login system ───────────────────────────────────────────────────
     auth_enabled:  bool = _bool("AUTH_ENABLED", True)
-    secret_key:    str  = os.getenv("SECRET_KEY", os.urandom(24).hex())
+    secret_key:    str  = os.getenv("SECRET_KEY", "") or _stable_secret_key()
     api_token:     str  = os.getenv("API_TOKEN",  "")   # token for /mcp and /v1 API clients
 
     # ── System prompt (can be overridden via env) ─────────────────────────────
