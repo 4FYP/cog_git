@@ -1,17 +1,6 @@
 {
   "admin": [
     {
-      "name": "Ray Construction",
-      "odoo_url": "http://209.38.66.156:8019",
-      "odoo_db": "Ray_UAT",
-      "odoo_user": "admin",
-      "odoo_password": "admin",
-      "github_repo": "cognitiveforce/Proptech-18",
-      "github_branch": "main",
-      "created_at": "2026-05-22T05:35:55.592479",
-      "active": false
-    },
-    {
       "name": "Protein Carbs",
       "odoo_url": "https://proteincarb-uat-32233070.dev.odoo.com",
       "odoo_db": "proteincarb-uat-32233070",
@@ -20,7 +9,19 @@
       "github_repo": "cognitiveforce/Proptech-18",
       "github_branch": "main",
       "created_at": "2026-05-22T05:41:51.221548",
-      "active": true
+      "active": false
+    },
+    {
+      "name": "Ray",
+      "odoo_url": "http://209.38.66.156:8019",
+      "odoo_db": "Ray_UAT",
+      "odoo_user": "admin",
+      "odoo_password": "admin",
+      "github_repo": "cognitiveforce/Proptech-18",
+      "github_branch": "main",
+      "created_at": "2026-05-25T10:31:40.026616",
+      "active": true,
+      "system_prompt_extra": "\n\n\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\nBUSINESS CONTEXT \u2014 RAY CONSTRUCTION L.L.C\n\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\n\nCOMPANY:\n  Name: RAY CONSTRUCTION L.L.C\n  Country: United Arab Emirates (UAE)\n  Currency: AED (Arab Emirates Dirham)\n  City: Dubai \u2014 Al Jadaf, Jaddaf Waterfront\n\nINSTALLED MODULES:\n  - Sales (sale_management)\n  - Invoicing / Accounting (account, base_accounting_kit)\n  - Inventory / Stock (stock)\n  - Purchase (purchase)\n  - Project Management (project)\n  - Construction Management (construction) \u2014 custom module\n  - HR & Employees (hr, hr_contract, hr_skills)\n  - Payroll (om_hr_payroll_18, om_hr_payroll_account_18)\n  - Attendance (hr_attendance)\n  - Time Off / Leaves (hr_holidays)\n  - Maintenance (maintenance)\n\nPRODUCT CATEGORIES (construction materials):\n  CEMENT, CONCRETE BLOCKS, CEMENT PLASTER, READYMIX CONCRETE,\n  STEEL, STEEL COUPLERS, AGGREGATES, INTERLOCK, BLOCK ACCESSORIES,\n  HARDWARE, ELECTRICAL, WOOD, GAS, TANKER SERVICE, A/C\n\nACCOUNTING JOURNALS:\n  INV  (sale)     \u2014 Customer Invoices\n  BILL (purchase) \u2014 Vendor Bills\n  BNK1 (bank)     \u2014 Bank\n  CSH1 (cash)     \u2014 Cash\n  PCSH (purchase) \u2014 Petty Cash\n  MISC (general)  \u2014 Miscellaneous Operations\n  STJ  (general)  \u2014 Inventory Valuation\n\nWAREHOUSE: WH (My Company) \u2014 single warehouse\n\nDEPARTMENTS: Administration\n\nWORKFLOW STATES:\n  Sale Orders:     draft(Quotation) \u2192 sent \u2192 sale(Confirmed) \u2192 cancel\n  Purchase Orders: draft(RFQ) \u2192 sent \u2192 to approve \u2192 purchase(PO) \u2192 done \u2192 cancel\n  Invoices:        draft \u2192 posted \u2192 cancel\n  Invoice Payment: not_paid \u2192 in_payment \u2192 paid | partial | reversed | blocked\n\nCUSTOM MODEL:\n  construction.project.milestone \u2014 tracks project milestones for construction projects\n\nIMPORTANT RULES FOR THIS COMPANY:\n1. Currency is always AED \u2014 never use USD or other currencies unless asked.\n2. Purchase orders with state='to approve' need manager approval before becoming a PO.\n3. For construction materials always search in product.template or product.product.\n4. Petty cash expenses use journal PCSH.\n5. When searching invoices always filter move_type: out_invoice=customer, in_invoice=vendor bill.\n6. For payroll queries use hr.payslip model.\n7. Construction project milestones are in construction.project.milestone model.\n\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550"
     }
   ]
 }

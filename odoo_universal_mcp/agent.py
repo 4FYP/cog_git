@@ -57,7 +57,7 @@ class DeepSeekAgent:
     def __init__(self, api_key: str, api_base: str, model: str,
                  temperature: float, max_tokens: int, max_iterations: int,
                  client, allow_mutations: bool, blocked_models: list,
-                 system_prompt: str, use_tools: bool = True):
+                 system_prompt: str, use_tools: bool = True, schema_db: str = ""):
         self.api_key        = api_key
         self.api_base       = api_base.rstrip("/")
         self.model          = model
@@ -69,6 +69,7 @@ class DeepSeekAgent:
         self.blocked_models = blocked_models
         self.system_prompt  = system_prompt
         self.use_tools      = use_tools
+        self.schema_db      = schema_db  # db name for schema RAG lookup
 
     def chat(self, messages: list) -> dict:
         """
@@ -91,9 +92,65 @@ class DeepSeekAgent:
         if len(messages) > _MAX_HISTORY:
             messages = messages[-_MAX_HISTORY:]
 
+        # Build system prompt — enriched with full schema RAG context
+        system_content = self.system_prompt or ""
+        if self.schema_db:
+            last_user = next(
+                (m["content"] for m in reversed(messages)
+                 if isinstance(m, dict) and m.get("role") == "user"
+                 and isinstance(m.get("content"), str)),
+                "",
+            )
+            if last_user:
+                try:
+                    from .schema_indexer import search_schema, schema_count, get_all_models_summary
+                    total = schema_count(self.schema_db)
+                    if total > 0:
+                        # Primary: semantic search — top 12 most relevant models
+                        hits = search_schema(last_user, self.schema_db, n=12)
+                        if hits:
+                            ctx = (
+                                "\n\n═══════════════════════════════════════════════════════════\n"
+                                f"ODOO SCHEMA CONTEXT (live database — {total} models indexed):\n"
+                                "CRITICAL: Use ONLY these exact model names and field names.\n"
+                                "NEVER guess a model or field — if not listed here, call odoo_get_fields first.\n"
+                                "═══════════════════════════════════════════════════════════\n\n"
+                            )
+                            # Group hits by relevance score
+                            high  = [h for h in hits if h["score"] >= 0.6]
+                            medium = [h for h in hits if 0.4 <= h["score"] < 0.6]
+                            low   = [h for h in hits if h["score"] < 0.4]
+
+                            if high:
+                                ctx += "── HIGHLY RELEVANT MODELS ──\n\n"
+                                ctx += "\n\n---\n\n".join(h["text"] for h in high)
+                            if medium:
+                                ctx += "\n\n── POSSIBLY RELEVANT MODELS ──\n\n"
+                                ctx += "\n\n---\n\n".join(h["text"] for h in medium)
+                            if low and not high and not medium:
+                                # Only show low-relevance if nothing better found
+                                ctx += "\n\n---\n\n".join(h["text"] for h in low)
+
+                            # Always append a compact model directory so DeepSeek
+                            # knows ALL available models (not just the top hits)
+                            summary = get_all_models_summary(self.schema_db)
+                            if summary:
+                                ctx += (
+                                    "\n\n═══════════════════════════════════════════════════════════\n"
+                                    "ALL AVAILABLE ODOO MODELS (model_name: Label):\n"
+                                    "If the model you need is not in the detailed list above,\n"
+                                    "call odoo_get_fields(model) to get its full field list.\n"
+                                    "═══════════════════════════════════════════════════════════\n\n"
+                                )
+                                ctx += summary
+
+                            system_content = system_content + ctx
+                except Exception as _e:
+                    _log.debug("Schema RAG inject failed: %s", _e)
+
         full_messages = []
-        if self.system_prompt:
-            full_messages.append({"role": "system", "content": self.system_prompt})
+        if system_content:
+            full_messages.append({"role": "system", "content": system_content})
         full_messages.extend(messages)
 
         tool_log   = []

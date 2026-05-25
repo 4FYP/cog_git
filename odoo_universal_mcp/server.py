@@ -178,7 +178,22 @@ def _pool_cleanup_worker():
                 _log.info("Pool: evicted idle connection %s", k)
 
 
+def _active_system_prompt() -> str:
+    """Return base system prompt + project-specific business context if available."""
+    base = cfg.system_prompt
+    try:
+        username = session.get("username")
+        if username:
+            project = get_active_project(username)
+            if project and project.get("system_prompt_extra"):
+                return base + project["system_prompt_extra"]
+    except Exception:
+        pass
+    return base
+
+
 def make_agent() -> DeepSeekAgent:
+    active_db = session.get("odoo_db") or cfg.odoo_db
     return DeepSeekAgent(
         api_key=cfg.deepseek_api_key,
         api_base=cfg.deepseek_api_base,
@@ -189,7 +204,8 @@ def make_agent() -> DeepSeekAgent:
         client=get_odoo(),
         allow_mutations=cfg.allow_mutations,
         blocked_models=cfg.blocked_models,
-        system_prompt=cfg.system_prompt,
+        system_prompt=_active_system_prompt(),
+        schema_db=active_db,
     )
 
 
@@ -210,8 +226,9 @@ def route_agent(message: str, client) -> tuple:
         client=client,
         allow_mutations=cfg.allow_mutations,
         blocked_models=cfg.blocked_models,
-        system_prompt=cfg.system_prompt,
+        system_prompt=_active_system_prompt(),
         use_tools=profile['use_tools'],
+        schema_db=session.get("odoo_db") or cfg.odoo_db,
     )
     return agent, task_type, profile['label']
 
@@ -220,54 +237,137 @@ def route_agent(message: str, client) -> tuple:
 
 
 
-_CARD_CSS = """
+_SPLIT_CSS = """
     *{{box-sizing:border-box;margin:0;padding:0}}
     body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;
-          background:#000;color:#e0e0e0;display:flex;align-items:center;
-          justify-content:center;min-height:100vh}}
-    .card{{background:#0d0d0d;border:1px solid #1c1c1c;border-radius:14px;
-           padding:2.5rem 2rem;width:100%;max-width:400px;box-shadow:0 24px 64px rgba(0,0,0,.6)}}
-    .logo{{display:flex;align-items:center;justify-content:center;margin:0 auto 1.2rem}}
-    .logo img{{width:180px;height:auto;display:block}}
-    h1{{font-size:1.25rem;font-weight:700;color:#fff;text-align:center;margin-bottom:.3rem}}
-    .sub{{color:#444;font-size:.82rem;text-align:center;margin-bottom:1.8rem;line-height:1.5}}
-    .sub strong{{color:#6366f1}}
-    label{{display:block;font-size:.78rem;color:#555;margin-bottom:.3rem;margin-top:.9rem}}
-    input{{width:100%;background:#060606;border:1px solid #1c1c1c;border-radius:8px;
-           padding:.6rem .85rem;color:#e0e0e0;font-size:.92rem;outline:none;
-           transition:border-color .15s}}
-    input:focus{{border-color:#6366f1}}
+          min-height:100vh;display:flex}}
+    /* ── Left panel ── */
+    .lp{{flex:1;background:#0a0a0f;color:#e2e8f0;display:flex;flex-direction:column;
+         justify-content:center;padding:3.5rem 4rem;position:relative;overflow:hidden}}
+    .lp::before{{content:'';position:absolute;top:-120px;left:-120px;width:400px;height:400px;
+                 background:radial-gradient(circle,rgba(99,102,241,.18) 0%,transparent 70%);
+                 pointer-events:none}}
+    .lp::after{{content:'';position:absolute;bottom:-80px;right:-80px;width:320px;height:320px;
+                background:radial-gradient(circle,rgba(139,92,246,.12) 0%,transparent 70%);
+                pointer-events:none}}
+    .lp-brand{{display:flex;align-items:center;gap:.6rem;margin-bottom:3rem}}
+    .lp-brand-dot{{width:32px;height:32px;border-radius:8px;
+                   background:linear-gradient(135deg,#6366f1,#8b5cf6);
+                   display:flex;align-items:center;justify-content:center;
+                   font-size:.75rem;font-weight:800;color:#fff;letter-spacing:-.5px}}
+    .lp-brand-name{{font-size:1rem;font-weight:700;color:#fff}}
+    .lp h1{{font-size:2.1rem;font-weight:800;line-height:1.22;margin-bottom:.75rem;
+             background:linear-gradient(135deg,#fff 40%,#a5b4fc);
+             -webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text}}
+    .lp-sub{{color:#64748b;font-size:.92rem;line-height:1.6;margin-bottom:2.8rem;max-width:420px}}
+    .feature{{display:flex;align-items:flex-start;gap:.9rem;margin-bottom:1.5rem}}
+    .feature-icon{{width:36px;height:36px;border-radius:9px;flex-shrink:0;
+                   display:flex;align-items:center;justify-content:center;font-size:1rem}}
+    .fi-blue{{background:rgba(99,102,241,.15)}}
+    .fi-purple{{background:rgba(139,92,246,.15)}}
+    .fi-green{{background:rgba(34,197,94,.12)}}
+    .fi-orange{{background:rgba(249,115,22,.12)}}
+    .feature-text h3{{font-size:.88rem;font-weight:600;color:#e2e8f0;margin-bottom:.2rem}}
+    .feature-text p{{font-size:.78rem;color:#475569;line-height:1.5}}
+    .lp-quote{{margin-top:3rem;padding:1.1rem 1.4rem;border-left:3px solid #6366f1;
+               background:rgba(99,102,241,.06);border-radius:0 8px 8px 0;max-width:440px}}
+    .lp-quote p{{font-size:.78rem;color:#94a3b8;line-height:1.6;font-style:italic}}
+    .lp-quote span{{display:block;margin-top:.5rem;font-size:.72rem;color:#6366f1;font-weight:600}}
+    /* ── Right panel ── */
+    .rp{{width:420px;flex-shrink:0;background:#fff;display:flex;flex-direction:column;
+         justify-content:center;padding:3rem 2.8rem}}
+    .rp h2{{font-size:1.35rem;font-weight:700;color:#111;margin-bottom:.3rem}}
+    .rp-sub{{font-size:.82rem;color:#6b7280;margin-bottom:1.8rem}}
+    .rp-sub strong{{color:#6366f1}}
+    label{{display:block;font-size:.78rem;color:#374151;font-weight:500;
+           margin-bottom:.3rem;margin-top:1rem}}
+    input[type=text],input[type=url],input[type=password],input[type=email]{{
+      width:100%;border:1px solid #d1d5db;border-radius:8px;
+      padding:.62rem .9rem;color:#111;font-size:.88rem;outline:none;
+      transition:border-color .15s;background:#fafafa}}
+    input:focus{{border-color:#6366f1;background:#fff;box-shadow:0 0 0 3px rgba(99,102,241,.1)}}
     .btn{{width:100%;background:#6366f1;color:#fff;border:none;border-radius:8px;
-          padding:.72rem;font-size:.95rem;cursor:pointer;font-weight:600;margin-top:1.4rem;
-          transition:background .15s}}
+          padding:.75rem;font-size:.95rem;cursor:pointer;font-weight:600;margin-top:1.5rem;
+          transition:background .15s;letter-spacing:.01em}}
     .btn:hover{{background:#4f46e5}}
-    .error{{background:#1a0808;border:1px solid #3d1a1a;color:#f87171;
-            border-radius:7px;padding:.55rem .85rem;margin-bottom:.8rem;font-size:.82rem;line-height:1.4}}
-    .back{{display:block;text-align:center;margin-top:1.1rem;font-size:.78rem;
-           color:#333;text-decoration:none;transition:color .12s}}
-    .back:hover{{color:#888}}
-    .step-badge{{display:flex;align-items:center;justify-content:center;gap:.4rem;
-                 margin-bottom:1.6rem}}
-    .step{{width:26px;height:4px;border-radius:2px;background:#1c1c1c}}
+    .error{{background:#fef2f2;border:1px solid #fecaca;color:#dc2626;
+            border-radius:7px;padding:.55rem .85rem;margin-bottom:.8rem;
+            font-size:.82rem;line-height:1.4}}
+    .back{{display:block;text-align:center;margin-top:1rem;font-size:.78rem;
+           color:#9ca3af;text-decoration:none;transition:color .12s}}
+    .back:hover{{color:#6366f1}}
+    .step-badge{{display:flex;align-items:center;gap:.4rem;margin-bottom:1.6rem}}
+    .step{{width:24px;height:3px;border-radius:2px;background:#e5e7eb}}
     .step.active{{background:#6366f1}}
-    .step.done{{background:#4ade80}}"""
+    .step.done{{background:#22c55e}}
+    .divider{{display:flex;align-items:center;gap:.7rem;margin:1.2rem 0}}
+    .divider hr{{flex:1;border:none;border-top:1px solid #e5e7eb}}
+    .divider span{{font-size:.73rem;color:#9ca3af}}
+    @media(max-width:700px){{
+      body{{flex-direction:column}}
+      .lp{{padding:2rem 1.5rem;flex:none}}
+      .lp h1{{font-size:1.5rem}}
+      .rp{{width:100%;padding:2rem 1.5rem}}
+    }}"""
 
 _SETUP_HTML = """<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Cognitive AI — Connect to Odoo</title>
   <style>{css}</style>
 </head>
 <body>
-  <div class="card">
-    <div class="logo"><img src="{logo_url}" alt="Cognitive AI"></div>
+  <!-- Left panel -->
+  <div class="lp">
+    <div class="lp-brand">
+      <div class="lp-brand-dot">AI</div>
+      <span class="lp-brand-name">Cognitive AI</span>
+    </div>
+    <h1>Your AI Odoo Expert</h1>
+    <p class="lp-sub">From quick answers to full development — just chat with your AI assistant that understands your business.</p>
+    <div class="feature">
+      <div class="feature-icon fi-blue">⚡</div>
+      <div class="feature-text">
+        <h3>Instant Insights</h3>
+        <p>Get answers, pull reports from your Odoo data in seconds.</p>
+      </div>
+    </div>
+    <div class="feature">
+      <div class="feature-icon fi-purple">🗣</div>
+      <div class="feature-text">
+        <h3>Configure in English</h3>
+        <p>Set up configurations by describing them.</p>
+      </div>
+    </div>
+    <div class="feature">
+      <div class="feature-icon fi-green">🛠</div>
+      <div class="feature-text">
+        <h3>Build Features Fast</h3>
+        <p>Developers build customisations by chatting. AI implements, you review and ship.</p>
+      </div>
+    </div>
+    <div class="feature">
+      <div class="feature-icon fi-orange">📈</div>
+      <div class="feature-text">
+        <h3>Scale Your Agency</h3>
+        <p>Deliver more projects without hiring, multiply your team's output.</p>
+      </div>
+    </div>
+    <div class="lp-quote">
+      <p>"Cognitive AI is faster now. Projects that took weeks now take days. AI is a game changer."</p>
+      <span>— Odoo Consultant</span>
+    </div>
+  </div>
+  <!-- Right panel -->
+  <div class="rp">
     <div class="step-badge">
       <div class="step active"></div>
       <div class="step"></div>
     </div>
-    <h1>Connect to Odoo</h1>
-    <p class="sub">Enter your Odoo server details to get started</p>
+    <h2>Connect to Odoo</h2>
+    <p class="rp-sub">Enter your Odoo server details to get started</p>
     {{error}}
     <form method="POST" action="/setup">
       <label>Odoo Server URL</label>
@@ -280,38 +380,75 @@ _SETUP_HTML = """<!DOCTYPE html>
     </form>
   </div>
 </body>
-</html>""".format(css=_CARD_CSS, logo_url="/logo.gif")
+</html>""".format(css=_SPLIT_CSS, logo_url="/logo.gif")
 
 _LOGIN_HTML = """<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Cognitive AI — Sign In</title>
   <style>{css}</style>
 </head>
 <body>
-  <div class="card">
-    <div class="logo"><img src="{logo_url}" alt="Cognitive AI"></div>
-    <div class="step-badge">
-      <div class="step done"></div>
-      <div class="step active"></div>
+  <!-- Left panel -->
+  <div class="lp">
+    <div class="lp-brand">
+      <div class="lp-brand-dot">AI</div>
+      <span class="lp-brand-name">Cognitive AI</span>
     </div>
-    <h1>Sign In</h1>
-    <p class="sub">Authenticating against <strong>{{db_name}}</strong></p>
+    <h1>Your AI Odoo Expert</h1>
+    <p class="lp-sub">From quick answers to full development — just chat with your AI assistant that understands your business.</p>
+    <div class="feature">
+      <div class="feature-icon fi-blue">⚡</div>
+      <div class="feature-text">
+        <h3>Instant Insights</h3>
+        <p>Get answers, pull reports from your Odoo data in seconds.</p>
+      </div>
+    </div>
+    <div class="feature">
+      <div class="feature-icon fi-purple">🗣</div>
+      <div class="feature-text">
+        <h3>Configure in English</h3>
+        <p>Set up configurations by describing them.</p>
+      </div>
+    </div>
+    <div class="feature">
+      <div class="feature-icon fi-green">🛠</div>
+      <div class="feature-text">
+        <h3>Build Features Fast</h3>
+        <p>Developers build customisations by chatting. AI implements, you review and ship.</p>
+      </div>
+    </div>
+    <div class="feature">
+      <div class="feature-icon fi-orange">📈</div>
+      <div class="feature-text">
+        <h3>Scale Your Agency</h3>
+        <p>Deliver more projects without hiring, multiply your team's output.</p>
+      </div>
+    </div>
+    <div class="lp-quote">
+      <p>"Cognitive AI is faster now. Projects that took weeks now take days. AI is a game changer."</p>
+      <span>— Odoo Consultant</span>
+    </div>
+  </div>
+  <!-- Right panel -->
+  <div class="rp">
+    <h2>Log in to your account</h2>
+    <p class="rp-sub" style="margin-bottom:1.6rem">Welcome back — sign in to continue</p>
     {{error}}
     <form method="POST" action="/login">
-      <label>Email / Username</label>
+      <label>Username / Email / Phone</label>
       <input type="text" name="email" autofocus autocomplete="username" required
-             placeholder="admin@example.com">
+             placeholder="Enter your username">
       <label>Password</label>
       <input type="password" name="password" autocomplete="current-password"
              required placeholder="••••••••">
-      <button class="btn" type="submit">Sign In</button>
+      <button class="btn" type="submit">Log In</button>
     </form>
-    <a class="back" href="/setup">← Change database</a>
   </div>
 </body>
-</html>""".format(css=_CARD_CSS, logo_url="/logo.gif")
+</html>""".format(css=_SPLIT_CSS, logo_url="/logo.gif")
 
 _ADMIN_HTML = """<!DOCTYPE html>
 <html>
@@ -406,8 +543,10 @@ def setup_post():
 def login_page():
     if session.get("username") and not request.args.get("next"):
         return redirect("/chat")
+    # Use session values if set (from /setup flow), otherwise fall back to env config
     if not session.get("setup_db"):
-        return redirect("/setup")
+        session["setup_url"] = cfg.odoo_url or ""
+        session["setup_db"]  = cfg.odoo_db  or ""
     return Response(_LOGIN_HTML.format(
         db_name=session["setup_db"],
         odoo_url=session["setup_url"],
@@ -417,49 +556,27 @@ def login_page():
 
 @app.post("/login")
 def login_post():
-    email    = request.form.get("email", "").strip()
+    username = request.form.get("email", "").strip()
     password = request.form.get("password", "")
-    url      = session.get("setup_url", cfg.odoo_url or "").rstrip("/")
-    db       = session.get("setup_db",  cfg.odoo_db  or "")
 
     def _err(msg):
         return Response(_LOGIN_HTML.format(
-            db_name=db, odoo_url=url,
+            db_name="", odoo_url="",
             error=f'<div class="error">{msg}</div>',
         ), content_type="text/html", status=401)
 
-    if not email or not password:
-        return _err("Please enter your email and password.")
+    if not username or not password:
+        return _err("Please enter your username and password.")
 
-    # ── Validate credentials against Odoo XML-RPC ──────────────────────
-    try:
-        common = xmlrpc.client.ServerProxy(f"{url}/xmlrpc/2/common", allow_none=True)
-        uid = common.authenticate(db, email, password, {})
-    except Exception as e:
-        _log.warning("Odoo connect error: %s", e)
-        return _err(f"Cannot reach Odoo server: {e}")
+    # ── Validate against local user store ──────────────────────────────
+    user = verify_user(username, password)
+    if not user:
+        return _err("Invalid username or password.")
 
-    if not uid:
-        return _err(f"Invalid email or password for database <strong>{db}</strong>.")
-
-    # ── Determine role from Odoo groups ────────────────────────────────
-    try:
-        models = xmlrpc.client.ServerProxy(f"{url}/xmlrpc/2/object", allow_none=True)
-        is_admin = models.execute_kw(db, uid, password,
-                                     "res.users", "has_group",
-                                     ["base.group_system"])
-        role = "admin" if is_admin else "user"
-    except Exception:
-        role = "user"
-
-    session["username"]     = email
-    session["role"]         = role
-    session["uid"]          = uid
-    session["odoo_url"]     = url
-    session["odoo_db"]      = db
-    session["odoo_password"] = password
-    session.permanent       = True
-    _log.info("Odoo login: %s uid=%s role=%s db=%s", email, uid, role, db)
+    session["username"]  = user["username"]
+    session["role"]      = user["role"]
+    session.permanent    = True
+    _log.info("Login: %s role=%s", user["username"], user["role"])
     return redirect(request.args.get("next") or "/chat")
 
 
@@ -483,7 +600,7 @@ def logout():
 
     if user:
         _log.info("Logout: %s", user)
-    return redirect("/chat")
+    return redirect("/login")
 
 
 @app.post("/connect/test")
@@ -814,6 +931,24 @@ def projects_switch():
         _odoo_pool.pop(old_key, None)
         _odoo_pool.clear()   # clear all to avoid any stale entries
     _log.info("Switched to project '%s' db=%s for %s", name, project["odoo_db"], username)
+
+    # Trigger schema re-index for the new project in background
+    def _reindex():
+        try:
+            from .schema_indexer import index_schema
+            client = OdooClient(
+                url=project["odoo_url"],
+                db=project["odoo_db"],
+                username=project.get("odoo_user", "admin"),
+                password=project.get("odoo_password", "admin"),
+            )
+            n = index_schema(client, project["odoo_db"])
+            _log.info("Schema RAG: indexed %d models for project '%s'", n, name)
+        except Exception as _e:
+            _log.warning("Schema RAG: index failed for project '%s' — %s", name, _e)
+
+    threading.Thread(target=_reindex, daemon=True, name=f"schema-{name}").start()
+
     return jsonify({"ok": True, "project": project})
 
 
@@ -2331,6 +2466,23 @@ def rag_upload():
             fn  = file_name.lower()
             if fn.endswith(".pdf"):
                 text = pdf_to_text(raw)
+            elif fn.endswith((".xlsx", ".xls")):
+                import io as _io
+                import openpyxl
+                wb = openpyxl.load_workbook(_io.BytesIO(raw), read_only=True, data_only=True)
+                lines = []
+                for sheet in wb.worksheets:
+                    lines.append(f"=== Sheet: {sheet.title} ===")
+                    for row in sheet.iter_rows(values_only=True):
+                        row_values = [str(c) if c is not None else "" for c in row]
+                        if any(v.strip() for v in row_values):
+                            lines.append("\t".join(row_values))
+                wb.close()
+                text = "\n".join(lines)
+            elif fn.endswith(".csv"):
+                import csv as _csv, io as _io
+                reader = _csv.reader(_io.StringIO(raw.decode("utf-8-sig", errors="replace")))
+                text = "\n".join("\t".join(row) for row in reader)
             else:
                 text = raw.decode("utf-8-sig", errors="replace")
         elif raw_text:
@@ -2399,8 +2551,8 @@ def rag_ui():
 
   <div class="card">
     <h2>Upload Document</h2>
-    <label>File (PDF, TXT, CSV)</label>
-    <input type="file" id="fileInput" accept=".pdf,.txt,.csv,.md">
+    <label>File (PDF, TXT, CSV, Excel)</label>
+    <input type="file" id="fileInput" accept=".pdf,.txt,.csv,.md,.xlsx,.xls">
     <div id="uploadMsg" class="msg"></div>
     <button onclick="uploadDoc()">Upload & Index</button>
   </div>
@@ -2747,6 +2899,27 @@ def main():
 
     # Start background pool cleanup thread
     threading.Thread(target=_pool_cleanup_worker, daemon=True, name="pool-cleanup").start()
+
+    # Auto-index Odoo schema for RAG context injection
+    def _schema_index_worker():
+        import time as _time
+        _time.sleep(5)  # give the server a moment to finish starting
+        try:
+            from .schema_indexer import index_schema
+            _log.info("Schema RAG: starting auto-index for db=%s …", cfg.odoo_db)
+            # Create a dedicated client — cannot use get_odoo() outside request context
+            direct_client = OdooClient(
+                url=cfg.odoo_url,
+                db=cfg.odoo_db,
+                username=cfg.odoo_user,
+                password=cfg.odoo_password,
+            )
+            n = index_schema(direct_client, cfg.odoo_db)
+            _log.info("Schema RAG: indexed %d models for db=%s ✓", n, cfg.odoo_db)
+        except Exception as _e:
+            _log.warning("Schema RAG: auto-index failed — %s", _e)
+
+    threading.Thread(target=_schema_index_worker, daemon=True, name="schema-indexer").start()
 
     app.run(host=cfg.host, port=cfg.port, debug=False, threaded=True)
 
