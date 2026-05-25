@@ -226,11 +226,19 @@ TOOL_DEFINITIONS = [
 
     # ── Project helpers ───────────────────────────────────────────────────────
     _f("search_tasks",
-       "Search project tasks.",
-       {"project_name":  _s("Project name filter"),
-        "assigned_to":   _s("Assigned user name filter"),
-        "stage_name":    _s("Stage name filter"),
-        "limit":         _i("Max results")}),
+       "Search project tasks, activities, sub-activities, and milestones. "
+       "In construction projects, main activities are parent tasks and sub-activities are child tasks. "
+       "Use project_name to filter by project (e.g. 'G+4 Villa'). "
+       "Use is_subtask=true to get only sub-activities/child tasks. "
+       "Use parent_task_name to get children of a specific activity. "
+       "Returns name, project, stage, parent task, resources (job_product_resource_ids), "
+       "planned qty, actual qty, and all relevant construction fields.",
+       {"project_name":      _s("Project name filter e.g. 'G+4 Villa'"),
+        "assigned_to":       _s("Assigned user name filter"),
+        "stage_name":        _s("Stage name filter"),
+        "is_subtask":        {"type": "boolean", "description": "If true, return only child/sub-tasks"},
+        "parent_task_name":  _s("Filter by parent task name to get its sub-activities"),
+        "limit":             _i("Max results (default 100 for project queries)")}),
 
     # ── Export ────────────────────────────────────────────────────────────────
     _f("export_to_csv",
@@ -426,7 +434,9 @@ TOOL_DEFINITIONS = [
 
     _f("excel_query",
        "Query, filter, or aggregate data from an uploaded Excel/CSV file stored server-side. "
-       "Always call this first after a file is uploaded to read its contents.",
+       "ONLY use this when the user has explicitly uploaded a file in this session and you have a file_id. "
+       "Do NOT use this to find Odoo project data, tasks, activities, or any live database records — "
+       "use odoo_search or search_tasks for that instead.",
        {"file_id":       _s("File ID returned by the file upload (required)"),
         "limit":         _i("Max rows to return (default 200)"),
         "offset":        _i("Row offset for pagination (default 0)"),
@@ -461,8 +471,11 @@ TOOL_DEFINITIONS = [
        ["headers", "rows"]),
 
     _f("rag_search",
-       "Search the internal knowledge base for company policies, SOPs, product manuals, "
-       "HR procedures, or any internal document. Use for company-specific questions only.",
+       "Search the internal knowledge base for uploaded company documents: policies, SOPs, "
+       "product manuals, HR procedures, or any manually uploaded document. "
+       "ONLY use this when the user asks about an uploaded document or company policy. "
+       "Do NOT use this for Odoo data queries (projects, tasks, invoices, sales, etc.) — "
+       "use odoo_search or search_tasks for live Odoo data instead.",
        {"query": _s("Search query"), "k": _i("Number of results (default 5)")},
        ["query"]),
 ]
@@ -866,10 +879,43 @@ def _search_tasks(args, client):
         domain.append(["user_ids.name", "ilike", args["assigned_to"]])
     if args.get("stage_name"):
         domain.append(["stage_id.name", "ilike", args["stage_name"]])
+    if args.get("is_subtask"):
+        domain.append(["parent_id", "!=", False])
+    if args.get("parent_task_name"):
+        domain.append(["parent_id.name", "ilike", args["parent_task_name"]])
+
+    # Fetch all available fields first, then request the ones that exist
+    try:
+        available = client.fields_get("project.task", ["string", "type"])
+    except Exception:
+        available = {}
+
+    # Core fields always requested
     fields = ["name", "project_id", "stage_id", "user_ids",
-              "date_deadline", "priority", "kanban_state"]
-    limit  = int(args.get("limit") or 20)
-    return client.search_read("project.task", domain, fields, limit)
+              "date_deadline", "priority", "parent_id", "child_ids",
+              "planned_hours", "effective_hours", "remaining_hours",
+              "description", "tag_ids", "kanban_state"]
+
+    # Construction-specific fields — add only if they exist in this Odoo instance
+    construction_fields = [
+        "job_product_resource_ids", "milestone_id", "activity_type",
+        "budgeted_qty", "actual_qty", "unit_price", "budgeted_amount",
+        "actual_amount", "resource_ids", "sub_activity_ids",
+        "quantity_done", "product_uom_qty",
+    ]
+    for f in construction_fields:
+        if f in available:
+            fields.append(f)
+
+    limit = int(args.get("limit") or 100)
+    result = client.search_read("project.task", domain, fields, limit)
+
+    # Enrich: count children for each task
+    for task in result:
+        task["_is_subtask"] = bool(task.get("parent_id"))
+        task["_subtask_count"] = len(task.get("child_ids") or [])
+
+    return result
 
 
 def _export_csv(args, client, blocked):
