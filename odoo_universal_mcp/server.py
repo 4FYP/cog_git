@@ -2900,24 +2900,49 @@ def main():
     # Start background pool cleanup thread
     threading.Thread(target=_pool_cleanup_worker, daemon=True, name="pool-cleanup").start()
 
-    # Auto-index Odoo schema for RAG context injection
+    # Auto-index Odoo schema for RAG context injection — indexes ALL projects
     def _schema_index_worker():
         import time as _time
         _time.sleep(5)  # give the server a moment to finish starting
+
+        from .schema_indexer import index_schema, schema_count
+        from .projects import _load as _load_projects
+
+        indexed = set()
+
+        # Index every project saved in projects.json
         try:
-            from .schema_indexer import index_schema
-            _log.info("Schema RAG: starting auto-index for db=%s …", cfg.odoo_db)
-            # Create a dedicated client — cannot use get_odoo() outside request context
-            direct_client = OdooClient(
-                url=cfg.odoo_url,
-                db=cfg.odoo_db,
-                username=cfg.odoo_user,
-                password=cfg.odoo_password,
-            )
-            n = index_schema(direct_client, cfg.odoo_db)
-            _log.info("Schema RAG: indexed %d models for db=%s ✓", n, cfg.odoo_db)
+            all_projects = _load_projects()
+            for username, projects in all_projects.items():
+                for project in projects:
+                    db  = project.get("odoo_db", "").strip()
+                    url = project.get("odoo_url", "").strip()
+                    usr = project.get("odoo_user", "admin")
+                    pwd = project.get("odoo_password", "admin")
+                    if not db or db in indexed:
+                        continue
+                    indexed.add(db)
+                    try:
+                        _log.info("Schema RAG: indexing project '%s' db=%s …",
+                                  project.get("name", ""), db)
+                        client = OdooClient(url=url, db=db, username=usr, password=pwd)
+                        n = index_schema(client, db)
+                        _log.info("Schema RAG: indexed %d models for db=%s ✓", n, db)
+                    except Exception as _e:
+                        _log.warning("Schema RAG: failed for db=%s — %s", db, _e)
         except Exception as _e:
-            _log.warning("Schema RAG: auto-index failed — %s", _e)
+            _log.warning("Schema RAG: projects load failed — %s", _e)
+
+        # Also index the .env default DB if not already done
+        if cfg.odoo_db and cfg.odoo_db not in indexed:
+            try:
+                _log.info("Schema RAG: indexing default db=%s …", cfg.odoo_db)
+                client = OdooClient(url=cfg.odoo_url, db=cfg.odoo_db,
+                                    username=cfg.odoo_user, password=cfg.odoo_password)
+                n = index_schema(client, cfg.odoo_db)
+                _log.info("Schema RAG: indexed %d models for db=%s ✓", n, cfg.odoo_db)
+            except Exception as _e:
+                _log.warning("Schema RAG: default db=%s failed — %s", cfg.odoo_db, _e)
 
     threading.Thread(target=_schema_index_worker, daemon=True, name="schema-indexer").start()
 
