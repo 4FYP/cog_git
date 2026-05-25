@@ -70,8 +70,6 @@ class OdooClient:
     def search_read(self, model: str, domain: list = None,
                     fields: list = None, limit: int = 20,
                     offset: int = 0, order: str = "") -> list:
-        import pdb;
-        pdb.set_trace()
         kw = {"limit": limit, "offset": offset}
         if fields:
             kw["fields"] = fields

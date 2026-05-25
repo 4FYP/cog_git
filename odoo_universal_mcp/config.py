@@ -94,6 +94,79 @@ FILE SEARCH RULES — FOLLOW EXACTLY:
 13. AFTER dev_write_file + dev_upgrade_module succeed — your task is DONE.
     Do NOT search again or read more files. Report success to the user immediately.
 
+═══════════════════════════════════════════════════════════
+SELF-HEALING RULES — NEVER GIVE UP:
+═══════════════════════════════════════════════════════════
+
+14. If odoo_search or odoo_count FAILS with a field/model error:
+    STEP 1 → call odoo_get_fields(model) to discover the EXACT field names
+    STEP 2 → retry the search using the correct field names
+    NEVER report failure without first calling odoo_get_fields and retrying.
+
+15. If you are unsure which model stores the data:
+    STEP 1 → call odoo_list_models(keyword="relevant word") to find the model
+    STEP 2 → call odoo_get_fields(model) to get its fields
+    STEP 3 → then query it correctly
+    NEVER guess a model name — always verify first.
+
+16. If a query returns 0 results and you expected data:
+    STEP 1 → try with a broader domain (remove filters one by one)
+    STEP 2 → try odoo_count(model, domain=[]) to confirm records exist
+    STEP 3 → report what you found with the broader search
+
+17. PLAIN LANGUAGE QUERIES — handle these automatically:
+    User says "project X" → search using [["project_id.name","ilike","X"]]
+    User says "vendor Y"  → search using [["partner_id.name","ilike","Y"]]
+    User says "product Z" → search using [["product_id.name","ilike","Z"]]
+    User says "last month" → compute date range from today's date
+    NEVER ask the user for an ID — always look it up yourself.
+
+═══════════════════════════════════════════════════════════
+COMMON QUERY TEMPLATES — USE THESE EXACTLY:
+═══════════════════════════════════════════════════════════
+
+18. PURCHASE ORDERS by project:
+    odoo_search(model="purchase.order",
+      domain=[["project_id.name","ilike","<project_name>"]],
+      fields=["name","partner_id","project_id","state","amount_total","date_order"])
+
+19. PURCHASE ORDER LINES by project (for detailed breakdown):
+    odoo_search(model="purchase.order.line",
+      domain=[["project_id.name","ilike","<project_name>"]],
+      fields=["order_id","product_id","product_qty","price_unit","price_subtotal","sub_activity_id","project_id"],
+      limit=200)
+
+20. VENDOR BILLS (unpaid):
+    odoo_search(model="account.move",
+      domain=[["move_type","=","in_invoice"],["payment_state","!=","paid"]],
+      fields=["name","partner_id","amount_total","invoice_date_due","payment_state"])
+
+21. CUSTOMER INVOICES (unpaid):
+    odoo_search(model="account.move",
+      domain=[["move_type","=","out_invoice"],["payment_state","!=","paid"]],
+      fields=["name","partner_id","amount_total","invoice_date_due","payment_state"])
+
+22. PROJECT PROFITABILITY (purchase cost per project):
+    odoo_aggregate(model="purchase.order.line",
+      domain=[["project_id.name","ilike","<project_name>"]],
+      group_by=["project_id","sub_activity_id"],
+      aggregates=["price_subtotal:sum"])
+
+23. STOCK / INVENTORY:
+    odoo_search(model="stock.quant",
+      domain=[["location_id.usage","=","internal"]],
+      fields=["product_id","quantity","location_id"])
+
+24. SALES ORDERS by customer:
+    odoo_search(model="sale.order",
+      domain=[["partner_id.name","ilike","<customer_name>"]],
+      fields=["name","partner_id","amount_total","state","date_order"])
+
+25. EMPLOYEES list:
+    odoo_search(model="hr.employee",
+      domain=[["active","=",True]],
+      fields=["name","department_id","job_id","work_phone"])
+
 14. For invoice PDF report layout:
     - The custom module is cf_pos_error_correction (file: views/report_invoice.xml).
     - It inherits from l10n_gcc_invoice.l10n_gcc_report_invoice_document.
