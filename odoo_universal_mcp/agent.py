@@ -72,8 +72,6 @@ class DeepSeekAgent:
         self.schema_db      = schema_db  # db name for schema RAG lookup
 
     def chat(self, messages: list) -> dict:
-        import pdb;
-        pdb.set_trace()
         """
         Run the agentic loop.
 
