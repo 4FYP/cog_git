@@ -72,6 +72,31 @@ app.config["PERMANENT_SESSION_LIFETIME"] = 60 * 60 * 24 * 30  # 30 days
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
+
+@app.errorhandler(Exception)
+def _handle_unhandled_exception(e):
+    """Return JSON (never HTML) for any unhandled exception on AJAX/API routes."""
+    _log.exception("Unhandled exception on %s %s", request.method, request.path)
+    if request.is_json or request.path.startswith(('/chat', '/mcp', '/v1/', '/connect')):
+        return jsonify({"error": str(e), "content": f"⚠️ Server error: {e}"}), 500
+    from werkzeug.exceptions import HTTPException
+    if isinstance(e, HTTPException):
+        return e
+    return jsonify({"error": str(e)}), 500
+
+
+@app.errorhandler(404)
+def _handle_404(e):
+    if request.is_json or request.path.startswith(('/chat', '/mcp', '/v1/')):
+        return jsonify({"error": "Not found", "path": request.path}), 404
+    return e
+
+
+@app.errorhandler(500)
+def _handle_500(e):
+    _log.error("500 error on %s %s: %s", request.method, request.path, e)
+    return jsonify({"error": str(e), "content": f"⚠️ Server error: {e}"}), 500
+
 # ── Per-session OdooClient pool ────────────────────────────────────────────────
 # Key: "{url}|{db}|{username}"  →  (OdooClient, last_used_timestamp)
 _odoo_pool: dict[str, tuple] = {}
@@ -2234,11 +2259,12 @@ def chat():
     try:
         agent  = make_agent()
         result = agent.chat(history)
+        import json as _json
+        resp_body = _json.dumps(result, default=str, ensure_ascii=False)
+        return Response(resp_body, content_type="application/json; charset=utf-8")
     except Exception as e:
         _log.exception("Chat error")
         return jsonify({"error": str(e)}), 500
-
-    return jsonify(result)
 
 
 @app.post("/chat/session")
@@ -2308,39 +2334,37 @@ def chat_session():
         result = agent.chat(history)
         result['task_type']  = task_type
         result['agent_used'] = agent_label
+
+        history.append({"role": "assistant", "content": result.get("content") or ""})
+        _save_session(session_id, history)
+
+        tool_calls = result.get("tool_calls_made") or []
+
+        open_records = [
+            tc["result"] for tc in tool_calls
+            if tc.get("tool") == "odoo_open_record"
+            and isinstance(tc.get("result"), dict) and tc["result"].get("url")
+        ]
+        exports = [
+            tc["result"] for tc in tool_calls
+            if tc.get("tool") in ("export_to_csv", "create_excel_file")
+            and isinstance(tc.get("result"), dict) and tc["result"].get("content_b64")
+        ]
+
+        result["session_id"]     = session_id
+        result["history_length"] = len(history)
+        result["open_records"]   = open_records
+        result["exports"]        = exports
+
+        import json as _json
+        resp_body = _json.dumps(result, default=str, ensure_ascii=False)
+        return Response(resp_body, content_type="application/json; charset=utf-8")
+
     except Exception as e:
         _log.exception("Chat session error")
         if history and history[-1].get("role") == "user":
             history.pop()
-        return jsonify({"error": str(e)}), 500
-
-    history.append({"role": "assistant", "content": result["content"]})
-    _save_session(session_id, history)   # persist to disk
-
-    tool_calls = result.get("tool_calls_made") or []
-
-    # Top-level open_record buttons
-    open_records = [
-        tc["result"] for tc in tool_calls
-        if tc.get("tool") == "odoo_open_record"
-        and isinstance(tc.get("result"), dict) and tc["result"].get("url")
-    ]
-
-    # Top-level export downloads
-    exports = [
-        tc["result"] for tc in tool_calls
-        if tc.get("tool") in ("export_to_csv", "create_excel_file")
-        and isinstance(tc.get("result"), dict) and tc["result"].get("content_b64")
-    ]
-
-    result["session_id"]     = session_id
-    result["history_length"] = len(history)
-    result["open_records"]   = open_records
-    result["exports"]        = exports
-
-    import json as _json
-    resp_body = _json.dumps(result, default=str, ensure_ascii=False)
-    return Response(resp_body, content_type="application/json; charset=utf-8")
+        return jsonify({"error": str(e), "content": f"⚠️ Server error: {e}"}), 500
 
 
 import re as _re
