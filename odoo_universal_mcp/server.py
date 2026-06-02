@@ -879,6 +879,58 @@ def admin_config_save():
         return jsonify({"error": str(e)}), 500
 
 
+@app.get("/github/status")
+@login_required
+def github_status():
+    """Return GitHub connection status for the current session/project."""
+    username = session.get("username", "")
+    project  = get_active_project(username) if username else None
+
+    token  = (project or {}).get("github_token",  "") or cfg.github_token  or ""
+    repo   = (project or {}).get("github_repo",   "") or cfg.github_repo   or ""
+    branch = (project or {}).get("github_branch", "") or cfg.github_branch or "main"
+    name   = cfg.git_user_name  or ""
+    email  = cfg.git_user_email or ""
+
+    connected = bool(token and repo)
+
+    if connected:
+        try:
+            import urllib.request as _ur
+            owner_repo = repo.replace("https://github.com/", "").rstrip(".git")
+            api_url    = f"https://api.github.com/repos/{owner_repo}"
+            req = _ur.Request(api_url, headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "odoo-mcp",
+            })
+            with _ur.urlopen(req, timeout=5) as resp:
+                import json as _j
+                data = _j.loads(resp.read())
+                repo_full = data.get("full_name", repo)
+                private   = data.get("private", False)
+                reachable = True
+        except Exception as _e:
+            repo_full = repo
+            private   = False
+            reachable = False
+            _log.warning("GitHub status check failed: %s", _e)
+    else:
+        repo_full = repo
+        private   = False
+        reachable = False
+
+    return jsonify({
+        "connected":  connected,
+        "reachable":  reachable,
+        "repo":       repo_full,
+        "branch":     branch,
+        "git_name":   name,
+        "git_email":  email,
+        "token_set":  bool(token),
+    })
+
+
 @app.post("/setup/github")
 @login_required
 def setup_github():
@@ -1243,6 +1295,16 @@ def chat_ui():
     a{{color:#6366f1;text-decoration:none}} a:hover{{text-decoration:underline}}
     select option{{background:#fff}}
 
+    /* ── GitHub status ── */
+    .gh-status-bar{{display:flex;align-items:center;gap:.45rem;padding:.4rem .5rem;border-radius:6px;font-size:.75rem;color:#555;cursor:default;margin-bottom:2px}}
+    .gh-dot{{width:8px;height:8px;border-radius:50%;flex-shrink:0}}
+    .gh-dot-loading{{background:#d1d5db;animation:gh-pulse 1.2s infinite}}
+    .gh-dot-ok{{background:#22c55e}}
+    .gh-dot-warn{{background:#f59e0b}}
+    .gh-dot-err{{background:#ef4444}}
+    @keyframes gh-pulse{{0%,100%{{opacity:.4}}50%{{opacity:1}}}}
+    .gh-status-label{{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}}
+
     /* ── Project switcher ── */
     .proj-wrap{{position:relative;padding:6px 8px 0}}
     .proj-btn{{display:flex;align-items:center;gap:.4rem;width:100%;background:#f3f4f6;border:1px solid #e0e0e0;border-radius:8px;padding:.45rem .65rem;cursor:pointer;font-size:.8rem;color:#374151;transition:all .15s;text-align:left}}
@@ -1292,6 +1354,10 @@ def chat_ui():
     <div class="sb-bottom">
       <a class="sb-link" href="/rag" target="_blank">📚 Knowledge Base</a>
       {'<button class="sb-link" onclick="openConfig()">⚙ Settings</button>' if is_admin else ''}
+      <div id="gh-status-bar" class="gh-status-bar" title="GitHub connection status">
+        <span id="gh-dot" class="gh-dot gh-dot-loading"></span>
+        <span id="gh-label" class="gh-status-label">Checking GitHub…</span>
+      </div>
       {_sidebar_auth_btn}
       <div class="sb-avatar">
         <div class="sb-av-circle">{initials}</div>
@@ -1911,7 +1977,34 @@ def chat_ui():
     if (wrap && !wrap.contains(e.target)) closeProjDD();
   }});
 
-  if (_isLoggedIn) {{ loadProjects(); loadSessionHistory(); }}
+  if (_isLoggedIn) {{ loadProjects(); loadSessionHistory(); loadGithubStatus(); }}
+
+  async function loadGithubStatus() {{
+    const dot   = document.getElementById('gh-dot');
+    const label = document.getElementById('gh-label');
+    if (!dot || !label) return;
+    try {{
+      const res  = await fetch('/github/status');
+      if (!res.ok) {{ throw new Error('HTTP ' + res.status); }}
+      const d = await res.json();
+      if (d.connected && d.reachable) {{
+        dot.className   = 'gh-dot gh-dot-ok';
+        label.textContent = '⎔ ' + (d.repo || 'GitHub') + ' (' + (d.branch || 'main') + ')';
+        label.title     = 'Connected to ' + d.repo + ' @ ' + d.branch;
+      }} else if (d.connected && !d.reachable) {{
+        dot.className   = 'gh-dot gh-dot-warn';
+        label.textContent = '⎔ ' + (d.repo || 'GitHub') + ' (unreachable)';
+        label.title     = 'Token and repo are set but GitHub could not be reached. Check your token or network.';
+      }} else {{
+        dot.className   = 'gh-dot gh-dot-err';
+        label.textContent = 'GitHub: Not connected';
+        label.title     = 'No GitHub token or repo configured. Go to ⚙ Settings to connect.';
+      }}
+    }} catch(e) {{
+      dot.className   = 'gh-dot gh-dot-err';
+      label.textContent = 'GitHub: Unknown';
+    }}
+  }}
 
   // ── New Project Modal ─────────────────────────────────────────────────────────
   function openSetupDB() {{
