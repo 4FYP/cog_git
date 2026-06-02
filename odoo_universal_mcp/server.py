@@ -1353,7 +1353,8 @@ def chat_ui():
 
     <div class="sb-bottom">
       <a class="sb-link" href="/rag" target="_blank">📚 Knowledge Base</a>
-      {'<button class="sb-link" onclick="openConfig()">⚙ Settings</button>' if is_admin else ''}
+      {'<button class="sb-link" onclick="openDbConfig()">🗄 DB Config</button>' if is_admin else ''}
+      {'<button class="sb-link" onclick="openGithubConfig()">🐙 GitHub Config</button>' if is_admin else ''}
       <div id="gh-status-bar" class="gh-status-bar" title="GitHub connection status">
         <span id="gh-dot" class="gh-dot gh-dot-loading"></span>
         <span id="gh-label" class="gh-status-label">Checking GitHub…</span>
@@ -1823,76 +1824,110 @@ def chat_ui():
   }});
 
   // ── Config modal ───────────────────────────────────────────────────────────
-  function openConfig() {{
-    document.getElementById('cfgOverlay').classList.add('open');
-    document.getElementById('cfgMsg').innerHTML = '';
+  // ── DB Config modal ───────────────────────────────────────────────────────
+  function openDbConfig() {{
+    document.getElementById('dbConfigOverlay').classList.add('open');
+    document.getElementById('dbCfgMsg').innerHTML = '';
     fetch('/admin/config')
       .then(r => r.json())
       .then(d => {{
-        document.getElementById('cOdooUrl').value    = d.ODOO_URL          || '';
-        document.getElementById('cOdooDb').value     = d.ODOO_DB           || '';
-        document.getElementById('cOdooUser').value   = d.ODOO_USER         || '';
-        document.getElementById('cOdooPass').value   = d.ODOO_PASSWORD     || '';
-        document.getElementById('cDsKey').value      = d.DEEPSEEK_API_KEY  || '';
-        document.getElementById('cDsModel').value    = d.DEEPSEEK_MODEL    || 'deepseek-chat';
-        document.getElementById('cDsBase').value     = d.DEEPSEEK_API_BASE || '';
-        document.getElementById('cMaxIter').value    = d.MAX_ITERATIONS    || '15';
-        document.getElementById('cMutations').checked = d.ALLOW_MUTATIONS === 'true';
-        document.getElementById('cGhToken').value    = d.GITHUB_TOKEN      || '';
-        document.getElementById('cGhRepo').value     = d.GITHUB_REPO       || '';
-        document.getElementById('cGhBranch').value   = d.GITHUB_BRANCH     || '';
-        document.getElementById('cGitName').value    = d.GIT_USER_NAME     || '';
-        document.getElementById('cGitEmail').value   = d.GIT_USER_EMAIL    || '';
+        document.getElementById('dbUrl').value  = d.ODOO_URL      || '';
+        document.getElementById('dbName').value = d.ODOO_DB       || '';
+        document.getElementById('dbUser').value = d.ODOO_USER     || '';
+        document.getElementById('dbPass').value = d.ODOO_PASSWORD || '';
       }})
-      .catch(e => showCfgMsg('err', 'Failed to load config: ' + e.message));
+      .catch(e => showDbCfgMsg('err', 'Failed to load config: ' + e.message));
   }}
 
-  function closeConfig() {{
-    document.getElementById('cfgOverlay').classList.remove('open');
+  function closeDbConfig() {{
+    document.getElementById('dbConfigOverlay').classList.remove('open');
   }}
 
-  async function saveConfig() {{
-    const btn = document.getElementById('cfgSaveBtn');
+  async function saveDbConfig() {{
+    const btn = document.getElementById('dbCfgSaveBtn');
     btn.disabled = true; btn.textContent = 'Saving…';
     const payload = {{
-      ODOO_URL:          document.getElementById('cOdooUrl').value.trim(),
-      ODOO_DB:           document.getElementById('cOdooDb').value.trim(),
-      ODOO_USER:         document.getElementById('cOdooUser').value.trim(),
-      ODOO_PASSWORD:     document.getElementById('cOdooPass').value,
-      DEEPSEEK_API_KEY:  document.getElementById('cDsKey').value,
-      DEEPSEEK_MODEL:    document.getElementById('cDsModel').value,
-      DEEPSEEK_API_BASE: document.getElementById('cDsBase').value.trim(),
-      MAX_ITERATIONS:    document.getElementById('cMaxIter').value,
-      ALLOW_MUTATIONS:   document.getElementById('cMutations').checked ? 'true' : 'false',
-      GITHUB_TOKEN:      document.getElementById('cGhToken').value,
-      GITHUB_REPO:       document.getElementById('cGhRepo').value.trim(),
-      GITHUB_BRANCH:     document.getElementById('cGhBranch').value.trim(),
-      GIT_USER_NAME:     document.getElementById('cGitName').value.trim(),
-      GIT_USER_EMAIL:    document.getElementById('cGitEmail').value.trim(),
+      ODOO_URL:      document.getElementById('dbUrl').value.trim(),
+      ODOO_DB:       document.getElementById('dbName').value.trim(),
+      ODOO_USER:     document.getElementById('dbUser').value.trim(),
+      ODOO_PASSWORD: document.getElementById('dbPass').value,
     }};
     try {{
       const res  = await fetch('/admin/config/save', {{
-        method:  'POST',
-        headers: {{'Content-Type': 'application/json'}},
-        body:    JSON.stringify(payload),
+        method: 'POST', headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify(payload),
       }});
       const data = await res.json();
-      if (data.error) showCfgMsg('err', '⚠ ' + data.error);
-      else            showCfgMsg('ok',  '✓ Saved and applied — no restart needed.');
+      if (data.error) showDbCfgMsg('err', '⚠ ' + data.error);
+      else {{ showDbCfgMsg('ok', '✓ DB config saved — no restart needed.'); }}
     }} catch(e) {{
-      showCfgMsg('err', '⚠ Network error: ' + e.message);
+      showDbCfgMsg('err', '⚠ Network error: ' + e.message);
     }} finally {{
       btn.disabled = false; btn.textContent = 'Save & Apply';
     }}
   }}
 
-  function showCfgMsg(type, text) {{
-    const el = document.getElementById('cfgMsg');
+  function showDbCfgMsg(type, text) {{
+    const el = document.getElementById('dbCfgMsg');
     el.innerHTML = '<div class="cfg-' + type + '">' + text + '</div>';
-    if (type === 'ok') setTimeout(() => {{ el.innerHTML = ''; }}, 4000);
+    if (type === 'ok') setTimeout(() => {{ el.innerHTML = ''; closeDbConfig(); }}, 2000);
   }}
 
-  document.addEventListener('keydown', e => {{ if (e.key === 'Escape') {{ closeConfig(); closeSetupDB(); }} }});
+  // ── GitHub Config modal ────────────────────────────────────────────────────
+  function openGithubConfig() {{
+    document.getElementById('githubConfigOverlay').classList.add('open');
+    document.getElementById('ghCfgMsg').innerHTML = '';
+    fetch('/admin/config')
+      .then(r => r.json())
+      .then(d => {{
+        document.getElementById('ghToken').value   = d.GITHUB_TOKEN   || '';
+        document.getElementById('ghRepo').value    = d.GITHUB_REPO    || '';
+        document.getElementById('ghBranch').value  = d.GITHUB_BRANCH  || '';
+        document.getElementById('ghGitName').value = d.GIT_USER_NAME  || '';
+        document.getElementById('ghGitEmail').value= d.GIT_USER_EMAIL || '';
+      }})
+      .catch(e => showGhCfgMsg('err', 'Failed to load config: ' + e.message));
+  }}
+
+  function closeGithubConfig() {{
+    document.getElementById('githubConfigOverlay').classList.remove('open');
+  }}
+
+  async function saveGithubConfig() {{
+    const btn = document.getElementById('ghCfgSaveBtn');
+    btn.disabled = true; btn.textContent = 'Saving…';
+    const payload = {{
+      GITHUB_TOKEN:   document.getElementById('ghToken').value,
+      GITHUB_REPO:    document.getElementById('ghRepo').value.trim(),
+      GITHUB_BRANCH:  document.getElementById('ghBranch').value.trim(),
+      GIT_USER_NAME:  document.getElementById('ghGitName').value.trim(),
+      GIT_USER_EMAIL: document.getElementById('ghGitEmail').value.trim(),
+    }};
+    try {{
+      const res  = await fetch('/admin/config/save', {{
+        method: 'POST', headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify(payload),
+      }});
+      const data = await res.json();
+      if (data.error) showGhCfgMsg('err', '⚠ ' + data.error);
+      else {{
+        showGhCfgMsg('ok', '✓ GitHub config saved.');
+        loadGithubStatus();
+      }}
+    }} catch(e) {{
+      showGhCfgMsg('err', '⚠ Network error: ' + e.message);
+    }} finally {{
+      btn.disabled = false; btn.textContent = 'Save & Apply';
+    }}
+  }}
+
+  function showGhCfgMsg(type, text) {{
+    const el = document.getElementById('ghCfgMsg');
+    el.innerHTML = '<div class="cfg-' + type + '">' + text + '</div>';
+    if (type === 'ok') setTimeout(() => {{ el.innerHTML = ''; closeGithubConfig(); }}, 2000);
+  }}
+
+  document.addEventListener('keydown', e => {{ if (e.key === 'Escape') {{ closeDbConfig(); closeGithubConfig(); closeSetupDB(); }} }});
 
   // Auto-open New Project modal when not connected
   const _isLoggedIn = {'false' if not is_logged_in else 'true'};
@@ -2156,67 +2191,56 @@ def chat_ui():
 </script>
 
 <!-- ── Config Modal ─────────────────────────────────────────────────────── -->
-<div class="cfg-overlay" id="cfgOverlay" onclick="if(event.target===this)closeConfig()">
+<!-- ── DB Config Modal ─────────────────────────────────────────────────────── -->
+<div class="cfg-overlay" id="dbConfigOverlay" onclick="if(event.target===this)closeDbConfig()">
   <div class="cfg-modal">
     <div class="cfg-hd">
-      <h2>⚙ Server Configuration</h2>
-      <button class="cfg-x" onclick="closeConfig()">✕</button>
+      <h2>🗄 DB Configuration</h2>
+      <button class="cfg-x" onclick="closeDbConfig()">✕</button>
     </div>
-    <div id="cfgMsg"></div>
+    <div id="dbCfgMsg"></div>
     <div class="cfg-body">
-
-      <div>
-        <div class="cfg-sec">🗄 Odoo Connection</div>
-        <div class="cfg-row"><label>URL</label>
-          <input id="cOdooUrl" type="url" placeholder="https://myodoo.example.com"/></div>
-        <div class="cfg-row"><label>Database</label>
-          <input id="cOdooDb" type="text" placeholder="mydb"/></div>
-        <div class="cfg-row"><label>Username</label>
-          <input id="cOdooUser" type="text" placeholder="admin" autocomplete="username"/></div>
-        <div class="cfg-row"><label>Password</label>
-          <input id="cOdooPass" type="password" placeholder="leave *** to keep current" autocomplete="current-password"/></div>
-      </div>
-
-      <div style="display:none">
-        <div class="cfg-sec">🤖 AI / DeepSeek</div>
-        <div class="cfg-row"><label>API Key</label>
-          <input id="cDsKey" type="password" placeholder="sk-… (leave *** to keep current)" autocomplete="off"/></div>
-        <div class="cfg-row"><label>Model</label>
-          <select id="cDsModel">
-            <option value="deepseek-chat">deepseek-chat</option>
-            <option value="deepseek-reasoner">deepseek-reasoner</option>
-            <option value="gpt-4o">gpt-4o</option>
-            <option value="gpt-4-turbo">gpt-4-turbo</option>
-          </select>
-        </div>
-        <div class="cfg-row"><label>API Base URL</label>
-          <input id="cDsBase" type="url" placeholder="https://api.deepseek.com"/></div>
-        <div class="cfg-row"><label>Max Iterations</label>
-          <input id="cMaxIter" type="number" min="1" max="50" placeholder="15"/></div>
-        <div class="cfg-row chk">
-          <input id="cMutations" type="checkbox"/>
-          <label for="cMutations">Allow Write / Create / Delete (mutations)</label>
-        </div>
-      </div>
-
-      <div>
-        <div class="cfg-sec">🐙 GitHub / Git</div>
-        <div class="cfg-row"><label>GitHub Token</label>
-          <input id="cGhToken" type="password" placeholder="ghp_… (leave *** to keep current)" autocomplete="off"/></div>
-        <div class="cfg-row"><label>Repository <span style="color:#9ca3af;font-weight:400">(owner/repo-name)</span></label>
-          <input id="cGhRepo" type="text" placeholder="e.g. RishabhRajHRMS/Protein-Carb_uat"/></div>
-        <div class="cfg-row"><label>Branch</label>
-          <input id="cGhBranch" type="text" placeholder="main"/></div>
-        <div class="cfg-row"><label>Git User Name</label>
-          <input id="cGitName" type="text" placeholder="RishabhRajHRMS"/></div>
-        <div class="cfg-row"><label>Git Email</label>
-          <input id="cGitEmail" type="email" placeholder="you@example.com"/></div>
-      </div>
-
+      <div class="cfg-sec">Odoo Connection</div>
+      <div class="cfg-row"><label>Odoo URL</label>
+        <input id="dbUrl" type="url" placeholder="https://myodoo.example.com"/></div>
+      <div class="cfg-row"><label>Database Name</label>
+        <input id="dbName" type="text" placeholder="mydb"/></div>
+      <div class="cfg-row"><label>Username</label>
+        <input id="dbUser" type="text" placeholder="admin" autocomplete="username"/></div>
+      <div class="cfg-row"><label>Password</label>
+        <input id="dbPass" type="password" placeholder="leave *** to keep current" autocomplete="current-password"/></div>
     </div>
     <div class="cfg-ft">
-      <button class="cfg-cancel" onclick="closeConfig()">Cancel</button>
-      <button class="cfg-save" id="cfgSaveBtn" onclick="saveConfig()">Save &amp; Apply</button>
+      <button class="cfg-cancel" onclick="closeDbConfig()">Cancel</button>
+      <button class="cfg-save" id="dbCfgSaveBtn" onclick="saveDbConfig()">Save &amp; Apply</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── GitHub Config Modal ─────────────────────────────────────────────────── -->
+<div class="cfg-overlay" id="githubConfigOverlay" onclick="if(event.target===this)closeGithubConfig()">
+  <div class="cfg-modal">
+    <div class="cfg-hd">
+      <h2>🐙 GitHub Configuration</h2>
+      <button class="cfg-x" onclick="closeGithubConfig()">✕</button>
+    </div>
+    <div id="ghCfgMsg"></div>
+    <div class="cfg-body">
+      <div class="cfg-sec">GitHub / Git Settings</div>
+      <div class="cfg-row"><label>GitHub Token <span style="color:#9ca3af;font-weight:400">(Personal Access Token)</span></label>
+        <input id="ghToken" type="password" placeholder="ghp_… (leave *** to keep current)" autocomplete="off"/></div>
+      <div class="cfg-row"><label>Repository <span style="color:#9ca3af;font-weight:400">(owner/repo-name)</span></label>
+        <input id="ghRepo" type="text" placeholder="e.g. RishabhRajHRMS/Protein-Carb_uat"/></div>
+      <div class="cfg-row"><label>Branch</label>
+        <input id="ghBranch" type="text" placeholder="main"/></div>
+      <div class="cfg-row"><label>Git User Name</label>
+        <input id="ghGitName" type="text" placeholder="YourGitHubUsername"/></div>
+      <div class="cfg-row"><label>Git Email</label>
+        <input id="ghGitEmail" type="email" placeholder="you@example.com"/></div>
+    </div>
+    <div class="cfg-ft">
+      <button class="cfg-cancel" onclick="closeGithubConfig()">Cancel</button>
+      <button class="cfg-save" id="ghCfgSaveBtn" onclick="saveGithubConfig()">Save &amp; Apply</button>
     </div>
   </div>
 </div>
