@@ -335,6 +335,20 @@ TOOL_DEFINITIONS = [
         "database":    _s("Database name — leave blank to use the configured ODOO_DB")},
        ["module_name"]),
 
+    _f("dev_add_field",
+       "Add a new field to an Odoo model AND its form view in one shot. "
+       "Automatically finds the right module, adds the Python field, injects it into the XML view, "
+       "and upgrades the module. Use this instead of doing it step-by-step. "
+       "Skips gracefully if the field already exists.",
+       {"model":       _s("Odoo model technical name e.g. sale.order or res.partner"),
+        "field_name":  _s("Technical field name e.g. is_true or x_custom_ref"),
+        "field_type":  _s("Odoo field type: Boolean, Char, Integer, Float, Text, Date, Many2one, Selection"),
+        "field_string":_s("Label shown in the UI e.g. 'Is True' — defaults to title-cased field_name"),
+        "module_name": _s("Module to add the field to. Leave blank to auto-detect from addons path."),
+        "comodel":     _s("For Many2one: the related model e.g. res.partner"),
+        "selection":   _s("For Selection: comma-separated pairs e.g. draft:Draft,done:Done")},
+       ["model", "field_name", "field_type"]),
+
     _f("dev_set_config",
        "Update the MCP server development configuration at runtime — no restart needed. "
        "Changes are applied immediately AND saved to .env for persistence. "
@@ -528,6 +542,7 @@ def _dispatch(name, args, client, allow_mutations, blocked):
     if name == "dev_write_file":    _mut(allow_mutations); return _dev_write_file(args)
     if name == "dev_patch_file":    _mut(allow_mutations); return _dev_patch_file(args)
     if name == "dev_upgrade_module": _mut(allow_mutations); return _dev_upgrade_module(args, client)
+    if name == "dev_add_field":      _mut(allow_mutations); return _dev_add_field(args, client)
     if name == "dev_set_config":    return _dev_set_config(args, client)
     # Git / GitHub
     if name == "git_setup":         return _git_setup(args)
@@ -1145,6 +1160,274 @@ def _dev_resolve_path(raw: str) -> str:
     )
 
 
+def _dev_add_field(args, client=None):
+    """
+    Add a field to an Odoo model + form view in a single tool call.
+    Steps: find module → patch/create model → patch/create view → fix manifest → upgrade.
+    """
+    import os, re, textwrap
+    from .config import cfg
+
+    model       = args["model"].strip()           # e.g. sale.order
+    field_name  = args["field_name"].strip()       # e.g. is_true
+    field_type  = args["field_type"].strip()       # e.g. Boolean
+    field_string = args.get("field_string") or field_name.replace("_", " ").title()
+    module_name  = (args.get("module_name") or "").strip()
+    comodel      = (args.get("comodel") or "").strip()
+    selection    = (args.get("selection") or "").strip()
+
+    addons = cfg.odoo_addons_path
+    if not addons or not os.path.isdir(addons):
+        return {"error": f"ODOO_ADDONS_PATH not set or not found: {addons}"}
+
+    steps = []
+
+    # ── 1. Find or pick a module ───────────────────────────────────────────────
+    target_module_path = None
+    target_module_name = module_name
+
+    if module_name:
+        candidate = os.path.join(addons, module_name)
+        if os.path.isdir(candidate):
+            target_module_path = candidate
+        else:
+            return {"error": f"Module '{module_name}' not found in {addons}"}
+    else:
+        # Search for a module that already inherits this model in a .py file
+        model_str = f'"{model}"'
+        for entry in sorted(os.listdir(addons)):
+            ep = os.path.join(addons, entry)
+            if not os.path.isdir(ep) or entry.startswith(".") or entry == "odoo_universal_mcp":
+                continue
+            # Walk py files looking for _inherit = "model"
+            for root, dirs, files in os.walk(ep):
+                dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git")]
+                for f in files:
+                    if f.endswith(".py"):
+                        try:
+                            txt = open(os.path.join(root, f)).read()
+                            if model_str in txt and "_inherit" in txt:
+                                target_module_path = ep
+                                target_module_name = entry
+                                break
+                        except OSError:
+                            pass
+                if target_module_path:
+                    break
+
+        # Fallback: create a new module
+        if not target_module_path:
+            safe_model = model.replace(".", "_")
+            target_module_name = f"cf_{safe_model}_custom"
+            target_module_path = os.path.join(addons, target_module_name)
+            steps.append(f"No existing module found — will create: {target_module_name}")
+
+    steps.append(f"Target module: {target_module_name} at {target_module_path}")
+
+    # ── 2. Build Python field definition ──────────────────────────────────────
+    ft = field_type.capitalize()
+    if ft == "Many2one":
+        if not comodel:
+            return {"error": "field_type=Many2one requires 'comodel' argument"}
+        field_def = f'    {field_name} = fields.Many2one("{comodel}", string="{field_string}")'
+    elif ft == "Selection":
+        if not selection:
+            return {"error": "field_type=Selection requires 'selection' argument (e.g. draft:Draft,done:Done)"}
+        sel_list = [(p.split(":")[0].strip(), p.split(":")[1].strip())
+                    for p in selection.split(",") if ":" in p]
+        sel_str  = str(sel_list)
+        field_def = f'    {field_name} = fields.Selection({sel_str}, string="{field_string}")'
+    else:
+        field_def = f'    {field_name} = fields.{ft}(string="{field_string}")'
+
+    # ── 3. Find or create models/<model_file>.py ──────────────────────────────
+    model_file_name = model.replace(".", "_") + ".py"
+    models_dir      = os.path.join(target_module_path, "models")
+    os.makedirs(models_dir, exist_ok=True)
+    model_file_path = os.path.join(models_dir, model_file_name)
+
+    if os.path.exists(model_file_path):
+        content = open(model_file_path).read()
+        if field_name in content:
+            steps.append(f"Field '{field_name}' already exists in {model_file_path} — skipping model edit.")
+        else:
+            # Patch: insert field after last existing fields.X line or after _inherit line
+            insert_after = None
+            for line in reversed(content.splitlines()):
+                if re.match(r"\s+\w+ = fields\.", line):
+                    insert_after = line
+                    break
+            if insert_after is None:
+                for line in content.splitlines():
+                    if "_inherit" in line:
+                        insert_after = line
+                        break
+            if insert_after:
+                new_content = content.replace(insert_after, insert_after + "\n" + field_def, 1)
+                open(model_file_path, "w").write(new_content)
+                steps.append(f"Added field to {model_file_path}")
+            else:
+                return {"error": f"Could not find insertion point in {model_file_path}"}
+    else:
+        # Create new model file
+        model_class = "".join(p.title() for p in model.replace(".", "_").split("_"))
+        new_py = textwrap.dedent(f"""\
+            # -*- coding: utf-8 -*-
+            from odoo import models, fields
+
+            class {model_class}(models.Model):
+                _inherit = "{model}"
+
+            {field_def}
+        """)
+        open(model_file_path, "w").write(new_py)
+        steps.append(f"Created {model_file_path}")
+
+    # ── 4. Ensure models/__init__.py imports the file ─────────────────────────
+    init_path = os.path.join(models_dir, "__init__.py")
+    import_line = f"from . import {model.replace('.', '_')}"
+    if os.path.exists(init_path):
+        init_txt = open(init_path).read()
+        if import_line not in init_txt:
+            open(init_path, "a").write(f"\n{import_line}\n")
+            steps.append(f"Updated {init_path}")
+    else:
+        open(init_path, "w").write(f"{import_line}\n")
+        steps.append(f"Created {init_path}")
+
+    # ── 5. Ensure module __init__.py imports models ───────────────────────────
+    mod_init = os.path.join(target_module_path, "__init__.py")
+    if os.path.exists(mod_init):
+        txt = open(mod_init).read()
+        if "from . import models" not in txt:
+            open(mod_init, "a").write("\nfrom . import models\n")
+            steps.append(f"Updated {mod_init}")
+    else:
+        open(mod_init, "w").write("from . import models\n")
+        steps.append(f"Created {mod_init}")
+
+    # ── 6. Find or create XML view file ───────────────────────────────────────
+    views_dir = os.path.join(target_module_path, "views")
+    os.makedirs(views_dir, exist_ok=True)
+
+    # Find best view file: prefer one already inheriting this model's form
+    view_file_path = None
+    model_ref      = model.replace(".", "_")
+    for fname in os.listdir(views_dir):
+        if fname.endswith(".xml"):
+            txt = open(os.path.join(views_dir, fname)).read()
+            if model in txt and ("form" in txt or "view_order_form" in txt):
+                view_file_path = os.path.join(views_dir, fname)
+                break
+    if view_file_path is None:
+        for fname in os.listdir(views_dir):
+            if fname.endswith(".xml"):
+                view_file_path = os.path.join(views_dir, fname)
+                break
+
+    if view_file_path and os.path.exists(view_file_path):
+        view_content = open(view_file_path).read()
+        if field_name in view_content:
+            steps.append(f"Field '{field_name}' already in view {view_file_path} — skipping view edit.")
+        else:
+            # Inject before </arch> of the form inherit
+            widget = ' widget="boolean_toggle"' if ft == "Boolean" else ""
+            field_xml = f'            <field name="{field_name}"{widget}/>'
+            # Try to inject inside an existing xpath, or add a new inherit block
+            if "<xpath" in view_content:
+                # Insert before closing </xpath>
+                view_content = re.sub(
+                    r'(</xpath>)',
+                    f'{field_xml}\n            \\1',
+                    view_content, count=1
+                )
+            else:
+                # Add before </arch>
+                view_content = view_content.replace(
+                    "</arch>",
+                    f"            {field_xml}\n            </arch>"
+                )
+            open(view_file_path, "w").write(view_content)
+            steps.append(f"Added field to view {view_file_path}")
+    else:
+        # Create new view file
+        # Find the right form view XML id for common models
+        _FORM_REFS = {
+            "sale.order":      "sale.view_order_form",
+            "purchase.order":  "purchase.view_purchase_form",
+            "res.partner":     "base.view_partner_form",
+            "account.move":    "account.view_move_form",
+            "stock.picking":   "stock.view_picking_form",
+            "mrp.production":  "mrp.mrp_production_form_view",
+        }
+        form_ref  = _FORM_REFS.get(model, f"{model.split('.')[0]}.view_{model_ref}_form")
+        view_id   = f"view_{model_ref}_form_inherit_{field_name}"
+        widget    = ' widget="boolean_toggle"' if ft == "Boolean" else ""
+        new_xml   = textwrap.dedent(f"""\
+            <?xml version="1.0" encoding="utf-8"?>
+            <odoo>
+                <record id="{view_id}" model="ir.ui.view">
+                    <field name="name">{model}.form.inherit.{field_name}</field>
+                    <field name="model">{model}</field>
+                    <field name="inherit_id" ref="{form_ref}"/>
+                    <field name="arch" type="xml">
+                        <xpath expr="//sheet" position="inside">
+                            <field name="{field_name}"{widget}/>
+                        </xpath>
+                    </field>
+                </record>
+            </odoo>
+        """)
+        view_file_path = os.path.join(views_dir, f"{model_ref}_views.xml")
+        open(view_file_path, "w").write(new_xml)
+        steps.append(f"Created view {view_file_path}")
+
+    # ── 7. Ensure __manifest__.py exists and lists the view ───────────────────
+    manifest_path = os.path.join(target_module_path, "__manifest__.py")
+    view_rel      = os.path.relpath(view_file_path, target_module_path).replace("\\", "/")
+
+    if os.path.exists(manifest_path):
+        mf = open(manifest_path).read()
+        if view_rel not in mf:
+            mf = re.sub(
+                r"('data'\s*:\s*\[)",
+                f"'data': ['{view_rel}', ",
+                mf, count=1
+            )
+            open(manifest_path, "w").write(mf)
+            steps.append(f"Added '{view_rel}' to manifest data list")
+        else:
+            steps.append("View already in manifest — no change needed")
+    else:
+        # Create minimal manifest
+        dep = model.split(".")[0]
+        new_mf = textwrap.dedent(f"""\
+            # -*- coding: utf-8 -*-
+            {{
+                'name': '{target_module_name}',
+                'version': '1.0.0',
+                'depends': ['{dep}'],
+                'data': ['{view_rel}'],
+                'installable': True,
+            }}
+        """)
+        open(manifest_path, "w").write(new_mf)
+        steps.append(f"Created {manifest_path}")
+
+    # ── 8. Upgrade the module ──────────────────────────────────────────────────
+    upgrade_result = _dev_upgrade_module({"module_name": target_module_name}, client)
+    steps.append(f"Upgrade: {upgrade_result.get('message') or upgrade_result.get('error') or upgrade_result}")
+
+    return {
+        "success": True,
+        "module":  target_module_name,
+        "field":   f"{field_name} ({field_type})",
+        "model":   model,
+        "steps":   steps,
+        "upgrade": upgrade_result,
+    }
+
+
 def _dev_list_files(args):
     import os
     path = _dev_resolve_path(args.get("path") or "")
@@ -1679,29 +1962,38 @@ def _git_commit(args):
 
 
 def _git_push(args):
+    import subprocess as _sp2
     path   = _git_resolve_path(args.get("path") or "")
     branch = args.get("branch") or ""
+    force  = args.get("force", False)
     remote = _inject_token(_git_get_remote_url(path))
 
-    # Always pull latest before pushing to avoid conflicts
-    pull_cmd = ["pull", "--rebase", remote, branch] if branch else ["pull", "--rebase", remote]
-    pull_r   = _run_git(pull_cmd, cwd=path)
-    if not pull_r["success"]:
-        return {
-            "success": False,
-            "step":    "pull",
-            "error":   f"Pull failed before push: {pull_r.get('stderr') or pull_r.get('stdout')}",
-            "note":    "Fix conflicts first, then try pushing again.",
-        }
+    # If a rebase is in progress, abort it first before pushing
+    rebase_dir = _os.path.join(path, ".git", "rebase-merge")
+    rebase_apply = _os.path.join(path, ".git", "rebase-apply")
+    if _os.path.exists(rebase_dir) or _os.path.exists(rebase_apply):
+        _run_git(["rebase", "--abort"], cwd=path)
 
-    # Now push
     push_cmd = ["push", remote, branch] if branch else ["push", remote]
-    push_r   = _run_git(push_cmd, cwd=path)
+    if force:
+        push_cmd.insert(1, "--force-with-lease")
+    push_r = _run_git(push_cmd, cwd=path)
+
+    if not push_r["success"]:
+        stderr = push_r.get("stderr", "")
+        if "non-fast-forward" in stderr or "rejected" in stderr:
+            return {
+                "success": False,
+                "error":   "Push rejected — remote has commits not in local branch.",
+                "note":    "The remote branch has diverged. Use force=True only if you are sure, or pull first.",
+                "stderr":  stderr,
+            }
+        return {"success": False, "error": stderr or push_r.get("stdout")}
+
     return {
-        "success":      push_r["success"],
-        "path":         path,
-        "pull_output":  pull_r.get("stdout") or "Already up to date.",
-        "push_output":  push_r.get("stdout") or push_r.get("stderr"),
+        "success":     True,
+        "path":        path,
+        "push_output": push_r.get("stdout") or push_r.get("stderr") or "Pushed successfully.",
     }
 
 

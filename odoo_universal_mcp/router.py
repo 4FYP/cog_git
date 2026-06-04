@@ -11,6 +11,27 @@ _default_model = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
 
 # ── Keyword classifier ────────────────────────────────────────────────────────
 
+_GIT_KW = [
+    'commit', 'push', 'pull', 'git push', 'git pull', 'git commit',
+    'push to github', 'push the code', 'push changes', 'push to git',
+    'commit and push', 'push to uat', 'push to main', 'push to branch',
+    'git status', 'git log', 'git diff', 'create branch', 'checkout branch',
+    'merge branch', 'stash', 'rebase', 'clone repo',
+]
+
+_DEV_KW = [
+    'add field', 'add boolean', 'add char', 'add integer', 'add many2one',
+    'add selection', 'add column', 'add a field', 'new field',
+    'create module', 'create model', 'new module', 'new model',
+    'modify view', 'update view', 'edit view', 'form view', 'tree view',
+    'modify model', 'update model', 'edit model',
+    'add to manifest', 'update manifest', '__manifest__',
+    'upgrade module', 'install module', 'dev_', 'write file', 'patch file',
+    'add method', 'override', 'inherit', 'extend model',
+    'sale order form', 'purchase order form', 'invoice form',
+    'technical name', 'field name',
+]
+
 _WRITE_KW = [
     'create', 'add new', 'make a', 'new order', 'new invoice', 'new task',
     'update', 'change ', 'edit ', 'modify', 'set ', 'assign ',
@@ -38,7 +59,11 @@ _SIMPLE_KW = [
 def classify_task(message: str) -> str:
     """Return the task type for a user message (keyword-based, fast)."""
     msg = message.lower()
-    # Priority order: write > reasoning > analytics > simple > general
+    # Priority order: git > development > write > reasoning > analytics > simple > general
+    if any(w in msg for w in _GIT_KW):
+        return 'git'
+    if any(w in msg for w in _DEV_KW):
+        return 'development'
     if any(w in msg for w in _WRITE_KW):
         return 'write_action'
     if any(w in msg for w in _REASONING_KW):
@@ -56,6 +81,22 @@ def classify_task(message: str) -> str:
 # to customise without touching code.
 
 AGENT_PROFILES: dict[str, dict] = {
+    'git': {
+        'label':          'Git Agent',
+        'model':          os.getenv('AGENT_GIT_MODEL',             _default_model),
+        'temperature':    float(os.getenv('AGENT_GIT_TEMP',        '0.0')),
+        'max_tokens':     int(os.getenv('AGENT_GIT_TOKENS',        '4096')),
+        'max_iterations': int(os.getenv('AGENT_GIT_ITERS',         '20')),
+        'use_tools':      True,
+    },
+    'development': {
+        'label':          'Dev Agent',
+        'model':          os.getenv('AGENT_DEV_MODEL',            _default_model),
+        'temperature':    float(os.getenv('AGENT_DEV_TEMP',       '0.0')),
+        'max_tokens':     int(os.getenv('AGENT_DEV_TOKENS',       '8192')),
+        'max_iterations': int(os.getenv('AGENT_DEV_ITERS',        '60')),
+        'use_tools':      True,
+    },
     'simple_query': {
         'label':          'Query Agent',
         'model':          os.getenv('AGENT_QUERY_MODEL',          _default_model),

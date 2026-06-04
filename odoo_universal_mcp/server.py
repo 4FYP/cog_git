@@ -208,10 +208,21 @@ def _active_system_prompt() -> str:
     base = cfg.system_prompt
     try:
         username = session.get("username")
-        if username:
-            project = get_active_project(username)
-            if project and project.get("system_prompt_extra"):
-                return base + project["system_prompt_extra"]
+        project  = get_active_project(username) if username else None
+
+        # Inject configured GitHub repo so the AI uses it as source of truth
+        repo   = (project or {}).get("github_repo",   "") or cfg.github_repo   or ""
+        branch = (project or {}).get("github_branch", "") or cfg.github_branch or "main"
+        if repo:
+            base += (
+                f"\n\nGitHub Configuration (use this as the source of truth):\n"
+                f"  Repository: {repo}\n"
+                f"  Branch: {branch}\n"
+                f"  Remote URL: https://github.com/{repo}.git\n"
+            )
+
+        if project and project.get("system_prompt_extra"):
+            base += project["system_prompt_extra"]
     except Exception:
         pass
     return base
@@ -931,6 +942,63 @@ def github_status():
     })
 
 
+@app.get("/github/modules")
+@login_required
+def github_modules():
+    """List Odoo modules in the connected GitHub repo (dirs containing __manifest__.py)."""
+    import urllib.request as _ur
+    username = session.get("username", "")
+    project  = get_active_project(username) if username else None
+    token  = (project or {}).get("github_token", "") or cfg.github_token or ""
+    repo   = (project or {}).get("github_repo",  "") or cfg.github_repo  or ""
+    branch = (project or {}).get("github_branch","") or cfg.github_branch or "main"
+
+    if not repo:
+        return jsonify({"modules": [], "error": "No repo configured"})
+
+    owner_repo = repo.replace("https://github.com/", "").rstrip("/").removesuffix(".git")
+    api_url    = f"https://api.github.com/repos/{owner_repo}/git/trees/{branch}?recursive=1"
+    headers    = {"Accept": "application/vnd.github+json", "User-Agent": "odoo-mcp"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        req = _ur.Request(api_url, headers=headers)
+        with _ur.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read())
+    except Exception as e:
+        _log.warning("github_modules fetch failed: %s", e)
+        return jsonify({"modules": [], "error": str(e)})
+
+    modules = set()
+    for item in data.get("tree", []):
+        path = item.get("path", "")
+        if path.endswith("/__manifest__.py") or path.endswith("/__openerp__.py"):
+            parts = path.split("/")
+            if len(parts) == 2:
+                modules.add(parts[0])
+
+    return jsonify({"modules": sorted(modules), "repo": owner_repo, "branch": branch})
+
+
+@app.get("/setup/github")
+@login_required
+def setup_github_get():
+    """Return current GitHub config for the sidebar modal — only requires login."""
+    def m(v): return "***" if v else ""
+    username = session.get("username", "")
+    project  = get_active_project(username) if username else None
+    token  = (project or {}).get("github_token",  "") or cfg.github_token  or ""
+    repo   = (project or {}).get("github_repo",   "") or cfg.github_repo   or ""
+    branch = (project or {}).get("github_branch", "") or cfg.github_branch or "main"
+    return jsonify({
+        "GITHUB_TOKEN":   m(token),
+        "GITHUB_REPO":    repo,
+        "GITHUB_BRANCH":  branch,
+        "GIT_USER_NAME":  cfg.git_user_name  or "",
+        "GIT_USER_EMAIL": cfg.git_user_email or "",
+    })
+
+
 @app.post("/setup/github")
 @login_required
 def setup_github():
@@ -947,6 +1015,19 @@ def setup_github():
             if "GITHUB_BRANCH" in filtered: fields["github_branch"] = filtered["GITHUB_BRANCH"]
             if fields:
                 update_active_project(session["username"], fields)
+        # Update the actual git remote in the addons directory to stay in sync
+        new_repo = filtered.get("GITHUB_REPO", "").strip()
+        if new_repo and cfg.odoo_addons_path:
+            import subprocess as _sp
+            token   = filtered.get("GITHUB_TOKEN") or cfg.github_token or ""
+            new_url = (
+                f"https://oauth2:{token}@github.com/{new_repo}.git"
+                if token else
+                f"https://github.com/{new_repo}.git"
+            )
+            _sp.run(["git", "remote", "set-url", "origin", new_url],
+                    cwd=cfg.odoo_addons_path, capture_output=True)
+            _log.info("Git remote updated to %s in %s", new_repo, cfg.odoo_addons_path)
         return jsonify({"success": True})
     except Exception as e:
         _log.exception("GitHub setup save error")
@@ -971,12 +1052,13 @@ def projects_save():
     username = session["username"]
     project = {
         "name": name,
-        "odoo_url":      session.get("odoo_url", ""),
-        "odoo_db":       session.get("odoo_db", ""),
-        "odoo_user":     session.get("odoo_user", session.get("username", "")),
-        "odoo_password": session.get("odoo_password", ""),
-        "github_repo":   body.get("github_repo", cfg.github_repo),
-        "github_branch": body.get("github_branch", cfg.github_branch),
+        "odoo_url":          session.get("odoo_url", ""),
+        "odoo_db":           session.get("odoo_db", ""),
+        "odoo_user":         session.get("odoo_user", session.get("username", "")),
+        "odoo_password":     session.get("odoo_password", ""),
+        "github_repo":       body.get("github_repo", cfg.github_repo),
+        "github_branch":     body.get("github_branch", cfg.github_branch),
+        "odoo_addons_path":  body.get("odoo_addons_path", cfg.odoo_addons_path),
     }
     save_project(username, project)
     _log.info("Project saved: %s for %s", name, username)
@@ -1003,6 +1085,12 @@ def projects_switch():
     session["setup_url"]     = project["odoo_url"]
     session["setup_db"]      = project["odoo_db"]
     session.modified         = True   # force Flask to write the updated session cookie
+
+    # Update global cfg so dev tools (dev_add_field etc.) use this project's addons path
+    if project.get("odoo_addons_path"):
+        cfg.odoo_addons_path = project["odoo_addons_path"]
+        _log.info("Dev addons path → %s", cfg.odoo_addons_path)
+
     # Evict entire pool so a fresh connection is made for the new project
     with _pool_lock:
         _odoo_pool.pop(old_key, None)
@@ -1295,6 +1383,27 @@ def chat_ui():
     a{{color:#6366f1;text-decoration:none}} a:hover{{text-decoration:underline}}
     select option{{background:#fff}}
 
+    /* ── Right panel (GitHub modules) ── */
+    #rpanel{{width:220px;min-width:220px;background:#f9f9fb;border-left:1px solid #e5e7eb;display:none;flex-direction:column;height:100vh;overflow:hidden;flex-shrink:0}}
+    #rpanel.visible{{display:flex}}
+    .rp-head{{padding:.85rem 1rem .6rem;border-bottom:1px solid #e5e7eb;display:flex;align-items:center;justify-content:space-between}}
+    .rp-head-title{{font-size:.78rem;font-weight:700;color:#374151;display:flex;align-items:center;gap:.4rem}}
+    .rp-repo-badge{{font-size:.65rem;color:#6366f1;background:#ede9fe;border-radius:4px;padding:1px 6px;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:180px}}
+    .rp-branch-badge{{font-size:.62rem;color:#16a34a;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:4px;padding:1px 6px;margin-left:.3rem}}
+    .rp-search{{padding:.5rem .7rem;border-bottom:1px solid #f0f0f0}}
+    .rp-search input{{width:100%;background:#fff;border:1px solid #e0e0e0;border-radius:6px;padding:.3rem .55rem;font-size:.75rem;color:#374151;outline:none}}
+    .rp-search input:focus{{border-color:#6366f1}}
+    .rp-list{{flex:1;overflow-y:auto;padding:.4rem .5rem}}
+    .rp-list::-webkit-scrollbar{{width:3px}}
+    .rp-list::-webkit-scrollbar-thumb{{background:#d1d5db;border-radius:2px}}
+    .rp-mod{{display:flex;align-items:center;gap:.4rem;padding:.38rem .5rem;border-radius:5px;cursor:pointer;font-size:.75rem;color:#374151;transition:all .1s;margin-bottom:1px}}
+    .rp-mod:hover{{background:#ede9fe;color:#4338ca}}
+    .rp-mod-icon{{font-size:.7rem;flex-shrink:0;color:#9ca3af}}
+    .rp-mod-name{{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}}
+    .rp-empty{{padding:1.5rem .8rem;text-align:center;font-size:.75rem;color:#9ca3af;line-height:1.6}}
+    .rp-loading{{padding:1.5rem .8rem;text-align:center;font-size:.75rem;color:#9ca3af}}
+    .rp-count{{font-size:.65rem;color:#9ca3af;margin-left:auto}}
+
     /* ── GitHub status ── */
     .gh-status-bar{{display:flex;align-items:center;gap:.45rem;padding:.4rem .5rem;border-radius:6px;font-size:.75rem;color:#555;cursor:default;margin-bottom:2px}}
     .gh-dot{{width:8px;height:8px;border-radius:50%;flex-shrink:0}}
@@ -1353,11 +1462,10 @@ def chat_ui():
 
     <div class="sb-bottom">
       <a class="sb-link" href="/rag" target="_blank">📚 Knowledge Base</a>
-      {'<button class="sb-link" onclick="openDbConfig()">🗄 DB Config</button>' if is_admin else ''}
-      {'<button class="sb-link" onclick="openGithubConfig()">🐙 GitHub Config</button>' if is_admin else ''}
-      <div id="gh-status-bar" class="gh-status-bar" title="GitHub connection status">
+      {'<button class="sb-link" onclick="openDbConfig()">🗄 DB Config</button>' if is_logged_in else ''}
+      <div id="gh-status-bar" class="gh-status-bar" title="Click to edit GitHub config" onclick="openGithubConfig()" style="display:none;cursor:pointer">
         <span id="gh-dot" class="gh-dot gh-dot-loading"></span>
-        <span id="gh-label" class="gh-status-label">Checking GitHub…</span>
+        <span id="gh-label" class="gh-status-label"></span>
       </div>
       {_sidebar_auth_btn}
       <div class="sb-avatar">
@@ -1877,7 +1985,7 @@ def chat_ui():
   function openGithubConfig() {{
     document.getElementById('githubConfigOverlay').classList.add('open');
     document.getElementById('ghCfgMsg').innerHTML = '';
-    fetch('/admin/config')
+    fetch('/setup/github')
       .then(r => r.json())
       .then(d => {{
         document.getElementById('ghToken').value   = d.GITHUB_TOKEN   || '';
@@ -1904,7 +2012,7 @@ def chat_ui():
       GIT_USER_EMAIL: document.getElementById('ghGitEmail').value.trim(),
     }};
     try {{
-      const res  = await fetch('/admin/config/save', {{
+      const res  = await fetch('/setup/github', {{
         method: 'POST', headers: {{'Content-Type': 'application/json'}},
         body: JSON.stringify(payload),
       }});
@@ -1937,6 +2045,7 @@ def chat_ui():
 
   // ── Project switcher ───────────────────────────────────────────────────────
   let _projList = [];
+  let _currentProjectName = '{active_proj_name}';
 
   async function loadProjects() {{
     try {{
@@ -1946,7 +2055,10 @@ def chat_ui():
       _projList = data.projects || [];
       renderProjDD();
       const active = _projList.find(p => p.active);
-      if (active) document.getElementById('projBtnName').textContent = active.name;
+      if (active) {{
+        document.getElementById('projBtnName').textContent = active.name;
+        _currentProjectName = active.name;
+      }}
     }} catch(e) {{}}
   }}
 
@@ -2015,30 +2127,97 @@ def chat_ui():
   if (_isLoggedIn) {{ loadProjects(); loadSessionHistory(); loadGithubStatus(); }}
 
   async function loadGithubStatus() {{
+    const bar   = document.getElementById('gh-status-bar');
     const dot   = document.getElementById('gh-dot');
     const label = document.getElementById('gh-label');
-    if (!dot || !label) return;
+    if (!dot || !label || !bar) return;
     try {{
       const res  = await fetch('/github/status');
       if (!res.ok) {{ throw new Error('HTTP ' + res.status); }}
       const d = await res.json();
       if (d.connected && d.reachable) {{
-        dot.className   = 'gh-dot gh-dot-ok';
+        bar.style.display = 'flex';
+        dot.className     = 'gh-dot gh-dot-ok';
         label.textContent = '⎔ ' + (d.repo || 'GitHub') + ' (' + (d.branch || 'main') + ')';
-        label.title     = 'Connected to ' + d.repo + ' @ ' + d.branch;
+        bar.title         = 'Connected to ' + d.repo + ' @ ' + d.branch;
+        loadGithubModules();
       }} else if (d.connected && !d.reachable) {{
-        dot.className   = 'gh-dot gh-dot-warn';
+        bar.style.display = 'flex';
+        dot.className     = 'gh-dot gh-dot-warn';
         label.textContent = '⎔ ' + (d.repo || 'GitHub') + ' (unreachable)';
-        label.title     = 'Token and repo are set but GitHub could not be reached. Check your token or network.';
+        bar.title         = 'Token and repo set but GitHub could not be reached.';
+        hideRPanel();
       }} else {{
-        dot.className   = 'gh-dot gh-dot-err';
-        label.textContent = 'GitHub: Not connected';
-        label.title     = 'No GitHub token or repo configured. Go to ⚙ Settings to connect.';
+        bar.style.display = 'none';
+        hideRPanel();
       }}
     }} catch(e) {{
-      dot.className   = 'gh-dot gh-dot-err';
-      label.textContent = 'GitHub: Unknown';
+      bar.style.display = 'none';
+      hideRPanel();
     }}
+  }}
+
+  let _allModules = [];
+
+  function hideRPanel() {{
+    const rp = document.getElementById('rpanel');
+    if (rp) rp.classList.remove('visible');
+  }}
+
+  async function loadGithubModules() {{
+    const rp    = document.getElementById('rpanel');
+    const list  = document.getElementById('rp-list');
+    const badge = document.getElementById('rp-repo-badge');
+    const brBadge = document.getElementById('rp-branch-badge');
+    const count = document.getElementById('rp-count');
+    if (!rp || !list) return;
+
+    rp.classList.add('visible');
+    list.innerHTML = '<div class="rp-loading">⏳ Loading modules…</div>';
+
+    try {{
+      const res  = await fetch('/github/modules');
+      const data = await res.json();
+      _allModules = data.modules || [];
+
+      if (badge)   badge.textContent   = data.repo   || '';
+      if (brBadge) brBadge.textContent = data.branch || 'main';
+      if (count)   count.textContent   = _allModules.length ? _allModules.length + ' modules' : '';
+
+      renderModules(_allModules);
+    }} catch(e) {{
+      list.innerHTML = '<div class="rp-empty">Failed to load modules.</div>';
+    }}
+  }}
+
+  function renderModules(modules) {{
+    const list = document.getElementById('rp-list');
+    if (!list) return;
+    if (!modules.length) {{
+      list.innerHTML = '<div class="rp-empty">No Odoo modules found in this repo.</div>';
+      return;
+    }}
+    list.innerHTML = modules.map(m =>
+      `<div class="rp-mod" onclick="insertModuleName('${{m}}')" title="${{m}}">
+        <span class="rp-mod-icon">📦</span>
+        <span class="rp-mod-name">${{m}}</span>
+       </div>`
+    ).join('');
+  }}
+
+  function filterModules(q) {{
+    const filtered = q ? _allModules.filter(m => m.toLowerCase().includes(q.toLowerCase())) : _allModules;
+    const count = document.getElementById('rp-count');
+    if (count) count.textContent = filtered.length + ' modules';
+    renderModules(filtered);
+  }}
+
+  function insertModuleName(name) {{
+    const inp = document.getElementById('input');
+    if (!inp) return;
+    const cur = inp.value;
+    inp.value = cur ? cur + ' ' + name : name;
+    inp.focus();
   }}
 
   // ── New Project Modal ─────────────────────────────────────────────────────────
@@ -2127,13 +2306,14 @@ def chat_ui():
         }});
         setTimeout(() => {{
           setMsgSDB('setupMsg3', '', '');
+          document.getElementById('sAddonsPath').value = '';
           document.getElementById('sGhToken').value = '';
           document.getElementById('sGhRepo').value = '';
           document.getElementById('sGhBranch').value = '';
           document.getElementById('sGitName').value = '';
           document.getElementById('sGitEmail').value = '';
           showSetupStep(3);
-          setTimeout(() => document.getElementById('sGhToken').focus(), 80);
+          setTimeout(() => document.getElementById('sAddonsPath').focus(), 80);
         }}, 600);
       }} else {{
         setMsgSDB('setupMsg2', 'err', '⚠ ' + (data.error || 'Login failed'));
@@ -2146,6 +2326,7 @@ def chat_ui():
   }}
 
   async function saveGithubSetup() {{
+    const addonsPath = document.getElementById('sAddonsPath').value.trim();
     const token  = document.getElementById('sGhToken').value.trim();
     const repo   = document.getElementById('sGhRepo').value.trim();
     const branch = document.getElementById('sGhBranch').value.trim();
@@ -2153,12 +2334,20 @@ def chat_ui():
     const email  = document.getElementById('sGitEmail').value.trim();
     const btn    = document.getElementById('setupGhBtn');
     setMsgSDB('setupMsg3', '', '');
-    if (!token && !repo && !name && !email) {{ skipGithubSetup(); return; }}
+    if (!token && !repo && !name && !email && !addonsPath) {{ skipGithubSetup(); return; }}
     if (repo && !repo.includes('/')) {{
       setMsgSDB('setupMsg3', 'err', '⚠ Repository must be in format: owner/repo-name');
       return;
     }}
     btn.disabled = true; btn.textContent = 'Saving…';
+    // Save addons path to the active project
+    if (addonsPath) {{
+      await fetch('/projects/save', {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{name: _currentProjectName || 'default', odoo_addons_path: addonsPath}})
+      }}).catch(() => {{}});
+    }}
     try {{
       const res  = await fetch('/setup/github', {{
         method: 'POST',
@@ -2310,6 +2499,11 @@ def chat_ui():
       <div class="sdb-body">
         <div id="setupMsg3" class="sdb-msg"></div>
         <div class="sdb-field">
+          <label>Addons Path <span style="color:#f59e0b;font-weight:400">★ Required for AI development</span></label>
+          <input id="sAddonsPath" type="text" placeholder="/home/user/odoo/custom/MyProject" autocomplete="off"/>
+        </div>
+        <div class="sdb-divider"></div>
+        <div class="sdb-field">
           <label>GitHub Token</label>
           <input id="sGhToken" type="password" placeholder="ghp_… personal access token" autocomplete="off"/>
         </div>
@@ -2336,6 +2530,28 @@ def chat_ui():
       </div>
     </div>
 
+  </div>
+</div>
+
+<!-- ── Right panel: GitHub Modules ──────────────────────────────────── -->
+<div id="rpanel">
+  <div class="rp-head">
+    <div style="display:flex;flex-direction:column;gap:2px;overflow:hidden;flex:1">
+      <div class="rp-head-title">
+        🐙 Modules
+        <span class="rp-count" id="rp-count"></span>
+      </div>
+      <div style="display:flex;align-items:center;gap:.3rem;flex-wrap:wrap">
+        <span class="rp-repo-badge" id="rp-repo-badge"></span>
+        <span class="rp-branch-badge" id="rp-branch-badge"></span>
+      </div>
+    </div>
+  </div>
+  <div class="rp-search">
+    <input type="text" id="rp-search" placeholder="Search modules…" oninput="filterModules(this.value)">
+  </div>
+  <div class="rp-list" id="rp-list">
+    <div class="rp-loading">Loading modules…</div>
   </div>
 </div>
 

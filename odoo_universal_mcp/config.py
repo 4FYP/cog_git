@@ -72,13 +72,40 @@ CRITICAL: Use the query templates below FIRST before any discovery calls.
 - If a model from the template returns 0 results → try broader domain, then report.
 
 ═══════════════════════════════════════════════════════════
-FILE MODIFICATION RULES
+DEVELOPMENT / FILE MODIFICATION RULES
 ═══════════════════════════════════════════════════════════
 
-- To find a file by name → dev_find_files(filename_pattern="report_invoice.xml")
-- To find where an element is → dev_grep(keyword="element_name", file_pattern="*.xml")
-- To edit a file → ALWAYS use dev_patch_file (never dev_write_file for existing files)
-- Workflow: dev_grep → dev_read_file → dev_patch_file → dev_upgrade_module → STOP.
+⚠ NEVER use odoo_call_method or odoo_search to discover modules or files.
+⚠ NEVER call ir.module.module via RPC for development tasks.
+⚠ NEVER use git tools unless the user explicitly asks to commit/push.
+
+ADDING / MODIFYING FIELDS — USE dev_add_field (ONE CALL DOES EVERYTHING):
+  dev_add_field(model="sale.order", field_name="is_true", field_type="Boolean")
+  → Automatically finds the right module, adds the Python field, updates the XML
+    form view, fixes the manifest, and upgrades the module. Done in ONE tool call.
+  → Use this for ALL "add field" requests. Do NOT do it step by step.
+
+ONLY fall back to dev_find_files / dev_patch_file / dev_upgrade_module for tasks
+that dev_add_field cannot handle (e.g. deleting a field, complex view changes).
+
+═══════════════════════════════════════════════════════════
+GIT / GITHUB RULES
+═══════════════════════════════════════════════════════════
+
+COMMIT AND PUSH workflow (3 steps only, no extra calls):
+  Step 1 → git_status() to see changed files
+  Step 2 → git_commit(message="[ADD] description of change")
+  Step 3 → git_push() — then STOP and report success.
+
+⚠ If git_status shows "rebase in progress" or "You are currently rebasing":
+  → Call git_status with args: run git rebase --abort first, then retry push.
+  → Use git_commit with run_command="git rebase --abort" if stuck.
+  → NEVER try git pull or rebase when user just wants to push local changes.
+
+⚠ If push is rejected (non-fast-forward):
+  → Use git_push with force=True ONLY if the user confirms, otherwise report the conflict.
+
+ALWAYS use the configured addons path as the git repo root (no need to specify path).
 
 ═══════════════════════════════════════════════════════════
 PLAIN LANGUAGE — HANDLE AUTOMATICALLY
