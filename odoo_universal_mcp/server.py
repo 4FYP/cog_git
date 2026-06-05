@@ -1017,7 +1017,7 @@ def setup_github():
                 update_active_project(session["username"], fields)
         # Update the actual git remote in the addons directory to stay in sync
         new_repo = filtered.get("GITHUB_REPO", "").strip()
-        if new_repo and cfg.odoo_addons_path:
+        if new_repo and cfg.odoo_addons_path and os.path.isdir(cfg.odoo_addons_path):
             import subprocess as _sp
             token   = filtered.get("GITHUB_TOKEN") or cfg.github_token or ""
             new_url = (
@@ -1028,6 +1028,8 @@ def setup_github():
             _sp.run(["git", "remote", "set-url", "origin", new_url],
                     cwd=cfg.odoo_addons_path, capture_output=True)
             _log.info("Git remote updated to %s in %s", new_repo, cfg.odoo_addons_path)
+        elif new_repo and cfg.odoo_addons_path and not os.path.isdir(cfg.odoo_addons_path):
+            _log.warning("Skipping git remote update — addons path does not exist: %s", cfg.odoo_addons_path)
         return jsonify({"success": True})
     except Exception as e:
         _log.exception("GitHub setup save error")
