@@ -53,6 +53,15 @@ _ANALYTICS_KW = [
 _SIMPLE_KW = [
     'how many', 'count', 'show me', 'list ', 'find ', 'get ',
     'what is', 'who is', 'which ', 'display', 'fetch',
+    'database', 'data base', 'which db', 'what db', 'connected to',
+    'total number', 'number of',
+]
+_EXPORT_KW = [
+    'export', 'download csv', 'download as csv', 'export to csv',
+]
+_IMPORT_KW = [
+    'import', 'upload csv', 'upload file', 'load csv', 'from csv',
+    'from excel', 'into odoo', 'into the odoo',
 ]
 
 
@@ -70,6 +79,10 @@ def classify_task(message: str) -> str:
         return 'reasoning'
     if any(w in msg for w in _ANALYTICS_KW):
         return 'analytics'
+    if any(w in msg for w in _EXPORT_KW):
+        return 'analytics'
+    if any(w in msg for w in _IMPORT_KW):
+        return 'write_action'
     if any(w in msg for w in _SIMPLE_KW):
         return 'simple_query'
     return 'general'

@@ -55,9 +55,11 @@ from .auth import (login_required, api_auth_required, require_role,
                    add_user, remove_user, change_password, set_active)
 
 # ── logging ───────────────────────────────────────────────────────────────────
+# Allow enabling DEBUG via environment variable ODOO_MCP_DEBUG=1/true/yes
+log_level = logging.DEBUG if os.getenv("ODOO_MCP_DEBUG", "").lower() in ("1", "true", "yes") else logging.INFO
 logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s  %(levelname)-8s  %(name)s  %(message)s",
+  level=log_level,
+  format="%(asctime)s  %(levelname)-8s  %(name)s  %(message)s",
 )
 _log = logging.getLogger("odoo_mcp")
 
@@ -71,6 +73,10 @@ app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 app.config["PERMANENT_SESSION_LIFETIME"] = 60 * 60 * 24 * 30  # 30 days
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+
+# Debug-only endpoints are enabled when ODOO_MCP_DEBUG is set.
+def _debug_enabled() -> bool:
+    return os.getenv("ODOO_MCP_DEBUG", "").lower() in ("1", "true", "yes")
 
 
 @app.errorhandler(Exception)
@@ -112,6 +118,36 @@ _sessions_lock = threading.Lock()
 
 def _session_path(sid: str) -> Path:
     return _SESSIONS_DIR / f"{sid}.json"
+
+
+
+@app.route('/debug/deepseek_last', methods=['GET'])
+def _debug_deepseek_last():
+    """Return the last DeepSeek request/response preview (debug only).
+
+    Only available when `ODOO_MCP_DEBUG` is enabled to avoid exposing data in
+    production. Returns JSON with keys: payload_keys, messages_preview,
+    sanitized_headers, response_preview, status, status_code.
+    """
+    if not _debug_enabled():
+        return jsonify({"error": "debug endpoints disabled"}), 403
+    try:
+        from .agent import _LAST_DEEPSEEK_CALL
+        if not _LAST_DEEPSEEK_CALL:
+            return jsonify({"status": "no_data"}), 204
+        # Ensure serializable
+        out = {
+            "payload_keys": _LAST_DEEPSEEK_CALL.get("payload_keys"),
+            "messages_preview": _LAST_DEEPSEEK_CALL.get("messages_preview"),
+            "sanitized_headers": _LAST_DEEPSEEK_CALL.get("sanitized_headers"),
+            "response_preview": _LAST_DEEPSEEK_CALL.get("response_preview"),
+            "status": _LAST_DEEPSEEK_CALL.get("status"),
+            "status_code": _LAST_DEEPSEEK_CALL.get("status_code"),
+        }
+        return jsonify(out)
+    except Exception as e:
+        _log.exception("Failed to return debug DeepSeek call: %s", e)
+        return jsonify({"error": str(e)}), 500
 
 
 def _load_session(sid: str) -> list:
@@ -171,13 +207,42 @@ class _SessionStore:
 _sessions = _SessionStore()
 
 
+def _apply_project_to_session(project: dict | None):
+    """Sync Flask session Odoo credentials from the active project."""
+    if not project:
+        return
+    changed = False
+    for proj_key, sess_key in (
+        ("odoo_url", "odoo_url"),
+        ("odoo_db", "odoo_db"),
+        ("odoo_user", "odoo_user"),
+        ("odoo_password", "odoo_password"),
+    ):
+        val = project.get(proj_key)
+        if val and session.get(sess_key) != val:
+            session[sess_key] = val
+            changed = True
+    if project.get("odoo_url"):
+        session["setup_url"] = project["odoo_url"]
+    if project.get("odoo_db"):
+        session["setup_db"] = project["odoo_db"]
+    if project.get("odoo_addons_path"):
+        cfg.odoo_addons_path = project["odoo_addons_path"]
+    if changed:
+        session.modified = True
+
+
 def get_odoo() -> OdooClient:
     """Return the OdooClient for the current user's session, creating one if needed."""
+    username = session.get("username")
+    if username:
+        _apply_project_to_session(get_active_project(username))
+
     url      = (session.get("odoo_url")      or cfg.odoo_url      or "").rstrip("/")
     db       = (session.get("odoo_db")       or cfg.odoo_db       or "")
     username = (session.get("odoo_user") or session.get("username") or cfg.odoo_user or "")
     password = (session.get("odoo_password") or cfg.odoo_password or "")
-    key      = f"{url}|{db}|{username}"
+    key      = f"{url}|{db}|{username}|{password}"
     _log.debug("get_odoo: url=%s db=%s user=%s", url, db, username)
 
     with _pool_lock:
@@ -221,8 +286,18 @@ def _active_system_prompt() -> str:
                 f"  Remote URL: https://github.com/{repo}.git\n"
             )
 
-        if project and project.get("system_prompt_extra"):
-            base += project["system_prompt_extra"]
+        if project:
+            base += (
+                f"\n\nCONNECTED ODOO DATABASE (live connection — use tools to query it):\n"
+                f"  Project: {project.get('name', '')}\n"
+                f"  Server URL: {project.get('odoo_url', '')}\n"
+                f"  Database: {project.get('odoo_db', '')}\n"
+                f"  User: {project.get('odoo_user', session.get('username', ''))}\n"
+                f"When the user asks which database you are using, answer with the above.\n"
+                f"Never say you lack database access — you have live Odoo XML-RPC tools.\n"
+            )
+            if project.get("system_prompt_extra"):
+                base += project["system_prompt_extra"]
     except Exception:
         pass
     return base
@@ -242,6 +317,24 @@ def make_agent() -> DeepSeekAgent:
         blocked_models=cfg.blocked_models,
         system_prompt=_active_system_prompt(),
         schema_db=active_db,
+    )
+
+
+def make_direct_agent() -> DeepSeekAgent:
+    """Create a direct DeepSeek agent with no system prompt and no tools."""
+    return DeepSeekAgent(
+        api_key=cfg.deepseek_api_key,
+        api_base=cfg.deepseek_api_base,
+        model=cfg.deepseek_model,
+        temperature=cfg.temperature,
+        max_tokens=cfg.max_tokens,
+        max_iterations=cfg.max_iterations,
+        client=get_odoo(),
+        allow_mutations=False,
+        blocked_models=[],
+        system_prompt="",
+        use_tools=False,
+        schema_db="",
     )
 
 
@@ -353,6 +446,8 @@ _SETUP_HTML = """<!DOCTYPE html>
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Cognitive AI — Connect to Odoo</title>
   <style>{css}</style>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/styles/github-dark.min.css">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/highlight.min.js"></script>
 </head>
 <body>
   <!-- Left panel -->
@@ -1041,7 +1136,9 @@ def setup_github():
 @app.get("/projects")
 @login_required
 def projects_list():
-    return jsonify({"projects": get_projects(session["username"])})
+    username = session["username"]
+    _apply_project_to_session(get_active_project(username))
+    return jsonify({"projects": get_projects(username)})
 
 
 @app.post("/projects/save")
@@ -1080,18 +1177,7 @@ def projects_switch():
         return jsonify({"error": f"Project '{name}' not found"}), 404
     # Update session with new project's connection details
     old_key = f"{session.get('odoo_url','').rstrip('/')}|{session.get('odoo_db','')}|{session.get('odoo_user', session.get('username',''))}"
-    session["odoo_url"]      = project["odoo_url"]
-    session["odoo_db"]       = project["odoo_db"]
-    session["odoo_user"]     = project.get("odoo_user", session["username"])
-    session["odoo_password"] = project.get("odoo_password", "")
-    session["setup_url"]     = project["odoo_url"]
-    session["setup_db"]      = project["odoo_db"]
-    session.modified         = True   # force Flask to write the updated session cookie
-
-    # Update global cfg so dev tools (dev_add_field etc.) use this project's addons path
-    if project.get("odoo_addons_path"):
-        cfg.odoo_addons_path = project["odoo_addons_path"]
-        _log.info("Dev addons path → %s", cfg.odoo_addons_path)
+    _apply_project_to_session(project)
 
     # Evict entire pool so a fresh connection is made for the new project
     with _pool_lock:
@@ -1169,9 +1255,11 @@ def sessions_delete(session_id: str):
 @app.get("/chat")
 def chat_ui():
     """Browser chat UI — accessible unauthenticated; shows New Project modal when not logged in."""
-    is_logged_in  = bool(session.get("username"))
-    is_admin      = session.get("role") == "admin"
     username      = session.get("username", "")
+    is_logged_in  = bool(username)
+    is_admin      = session.get("role") == "admin"
+    if is_logged_in:
+        _apply_project_to_session(get_active_project(username))
     initials      = ("".join(p[0].upper() for p in username.split()[:2]) or username[:2].upper()) if username else "?"
     connected_db  = session.get("odoo_db") or cfg.odoo_db or ""
     active_proj   = get_active_project(username) if is_logged_in else None
@@ -1302,6 +1390,12 @@ def chat_ui():
     .dl-btn{{display:inline-block;margin-top:.4rem;margin-right:.3rem;background:#f0fdf4;color:#16a34a;border:1px solid #bbf7d0;border-radius:6px;padding:.28rem .75rem;font-size:.78rem;cursor:pointer;text-decoration:none}}
     .dl-btn:hover{{background:#dcfce7;color:#15803d}}
     .user-img{{max-width:220px;max-height:160px;border-radius:8px;display:block;margin-top:.4rem}}
+    .data-table-wrapper{{width:100%;overflow-x:auto;overflow-y:hidden;margin-top:1rem;padding-bottom:.25rem}}
+    .data-table{{min-width:1200px;border-collapse:collapse;font-size:.85rem;table-layout:auto}}
+    .data-table th,.data-table td{{border:1px solid #d1d5db;padding:.45rem .55rem;text-align:left;min-width:140px}}
+    .data-table th{{background:#f3f4f6;color:#111;font-weight:600;white-space:nowrap}}
+    .data-table td{{white-space:normal;word-break:break-word}}
+    .data-table tr:nth-child(even) td{{background:#fafafc}}
 
     /* ── Typing ── */
     .typing-bubble{{background:#f3f4f6;border:1px solid #e5e7eb;border-radius:2px 12px 12px 12px;padding:.6rem .9rem;display:flex;gap:4px;align-items:center}}
@@ -1326,6 +1420,8 @@ def chat_ui():
     #send{{background:#6366f1;color:#fff;border:none;border-radius:8px;width:36px;height:36px;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:background .15s;align-self:flex-end;margin-bottom:0}}
     #send:hover{{background:#4f46e5}}
     #send:disabled{{background:#e5e7eb;color:#9ca3af;cursor:not-allowed}}
+    #stop{{background:#f43f5e;color:#fff;border:none;border-radius:50%;width:34px;height:34px;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0;margin-left:.5rem;margin-bottom:0;display:none}}
+    #stop:disabled{{background:#fca5a5;color:#fff;opacity:.6;cursor:not-allowed}}
     .input-hint{{font-size:.68rem;color:#9ca3af;text-align:center;margin-top:.35rem}}
 
     /* ── Config modal ── */
@@ -1433,6 +1529,11 @@ def chat_ui():
     .proj-dd-del:hover{{opacity:1;background:#fef2f2}}
     .proj-dd-add{{display:flex;align-items:center;gap:.4rem;padding:.5rem .75rem;cursor:pointer;font-size:.78rem;color:#6366f1;border-top:1px solid #f0f0f0;transition:background .1s;font-weight:600}}
     .proj-dd-add:hover{{background:#ede9fe}}
+    /* ── Code block styling ───────────────────────────────────────── */
+    pre.code-block, pre code{{background:#0f1724;color:#e6eef8;padding:12px;border-radius:8px;overflow:auto;font-family:SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:0.9rem;line-height:1.45}}
+    pre.code-block{{margin:0 0 .8rem 0}}
+    pre.code-block .lang-label{{display:block;color:#9ca3af;font-size:.75rem;margin-bottom:6px}}
+    code.inline{{background:#f3f4f6;padding:2px 6px;border-radius:6px;font-family:SFMono-Regular,Menlo,monospace}}
   </style>
 </head>
 <body>
@@ -1464,7 +1565,7 @@ def chat_ui():
 
     <div class="sb-bottom">
       <a class="sb-link" href="/rag" target="_blank">📚 Knowledge Base</a>
-      {'<button class="sb-link" onclick="openDbConfig()">🗄 DB Config</button>' if is_logged_in else ''}
+      {'<button class="sb-link" onclick="openDbConfig()" style="display: none;">🗄 DB Config</button>' if is_logged_in else ''}
       <div id="gh-status-bar" class="gh-status-bar" title="Click to edit GitHub config" onclick="openGithubConfig()" style="display:none;cursor:pointer">
         <span id="gh-dot" class="gh-dot gh-dot-loading"></span>
         <span id="gh-label" class="gh-status-label"></span>
@@ -1507,6 +1608,10 @@ def chat_ui():
             <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
           </svg>
         </button>
+        <button id="stop" onclick="stopMessage()" title="Stop" disabled>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" stroke="none"><circle cx="12" cy="12" r="10"/></svg>
+        </button>
+        { '<button id="dbg-send" onclick="sendMessage()" title="Debug send" style="margin-left:8px;padding:.4rem .55rem;border-radius:6px;border:1px solid #e5e7eb;background:#fff;color:#333;font-size:.82rem">DBG</button>' if _debug_enabled() else '' }
       </div>
       <div class="input-hint">{_input_hint}</div>
     </div>
@@ -1517,6 +1622,7 @@ def chat_ui():
   let sessionList  = [];   // {{id, title, msgCount}}
   let attachedFile  = null;
   let attachedImage = null;
+  let currentFetchController = null;
 
   // ── File attach ────────────────────────────────────────────────────────────
   async function attachFile(input) {{
@@ -1596,9 +1702,13 @@ def chat_ui():
     setActiveHistoryItem(id);
     // Persist to server
     fetch('/sessions/record', {{
+
+
       method: 'POST',
       headers: {{'Content-Type': 'application/json'}},
       body: JSON.stringify({{session_id: id, title, msg_count: msgCount}})
+
+      
     }}).catch(() => {{}});
   }}
 
@@ -1717,7 +1827,8 @@ def chat_ui():
 
   async function sendMessage() {{
     const input = document.getElementById('input');
-    const msg   = input.value.trim();
+    console.log('[DEBUG] sendMessage invoked, inputEl=', input);
+    const msg   = input ? input.value.trim() : '';
     if (!msg) return;
 
     input.value = '';
@@ -1739,11 +1850,15 @@ def chat_ui():
     }} else if (attachedFile) {{
       const fc = attachedFile;
       userDisplay = msg + '\\n📄 ' + fc.filename + ' (' + fc.total + ' rows, ' + fc.headers.length + ' cols)';
+      payload.file_id = fc.file_id;
       payload.message = msg + '\\n\\n'
         + '[Excel file attached: **' + fc.filename + '**]\\n'
         + 'Rows: ' + fc.total + ' | Columns (' + fc.headers.length + '): ' + fc.headers.join(', ') + '\\n'
         + 'file_id: ' + fc.file_id + '\\n\\n'
-        + 'Use the excel_query tool with file_id="' + fc.file_id + '" to read and analyse this file.';
+        + 'IMPORT THIS FILE INTO ODOO NOW.\\n'
+        + 'Step 1: call excel_query with file_id="' + fc.file_id + '" to read ALL rows.\\n'
+        + 'Step 2: create/import the records in Odoo (odoo_create etc.).\\n'
+        + 'Do NOT stop after saying you will read the file — execute the tools and complete the import.';
       clearFile();
     }}
 
@@ -1753,10 +1868,21 @@ def chat_ui():
     document.getElementById('send').disabled = true;
 
     try {{
+      // Create an AbortController so the request can be cancelled
+      try {{ if (currentFetchController) {{ currentFetchController = null; }} }} catch(e){{}}
+      const controller = new AbortController();
+      currentFetchController = controller;
+      // show stop button, hide send while request is inflight
+      const sendBtn = document.getElementById('send');
+      const stopBtn = document.getElementById('stop');
+      if (sendBtn) sendBtn.style.display = 'none';
+      if (stopBtn) {{ stopBtn.style.display = 'flex'; stopBtn.disabled = false; }}
+
       const res  = await fetch('/chat/session', {{
         method:  'POST',
         headers: {{'Content-Type': 'application/json'}},
-        body:    JSON.stringify(payload)
+        body:    JSON.stringify(payload),
+        signal:  controller.signal
       }});
       const data = await res.json();
       typing.remove();
@@ -1770,9 +1896,10 @@ def chat_ui():
         const content   = data.content  || '';
         const openLinks = data.open_records || [];
         const exports   = data.exports  || [];
+        const excelTable = data.excel_table || null;
         const toolsUsed = (data.tool_calls_made || []).map(t => t.tool).join(', ');
         const extra     = toolsUsed ? '🔧 ' + toolsUsed : '';
-        appendMessage('assistant', content, extra, openLinks, exports);
+        appendMessage('assistant', content, extra, openLinks, exports, null, excelTable);
 
         document.getElementById('tb-title').textContent = title;
         updateMsgCount(msgCount);
@@ -1780,17 +1907,40 @@ def chat_ui():
       }}
     }} catch(e) {{
       typing.remove();
-      appendMessage('error', '⚠️ Network error: ' + e.message, '', [], []);
+      if (e.name === 'AbortError') {{
+        appendMessage('error', '⚠️ Message sending stopped by user.', '', [], []);
+      }} else {{
+        appendMessage('error', '⚠️ Network error: ' + e.message, '', [], []);
+      }}
+    }} finally {{
+      // Cleanup controller and buttons
+      try {{ if (currentFetchController) {{ currentFetchController = null; }} }} catch(e){{}}
+      const stopBtn = document.getElementById('stop');
+      const sendBtn = document.getElementById('send');
+      if (stopBtn) {{ stopBtn.disabled = true; stopBtn.style.display = 'none'; }}
+      if (sendBtn) {{ sendBtn.disabled = false; sendBtn.style.display = 'flex'; }}
+      input.focus();
     }}
-
-    document.getElementById('send').disabled = false;
-    input.focus();
   }}
 
   // ── Strip RAG knowledge_base prefix from user messages ───────────────────
   function stripRagPrefix(text) {{
     if (!text) return text;
     return text.replace(/^<knowledge_base>[\s\S]*?<\/knowledge_base>\s*Use the knowledge above if relevant to answer:\s*/i, '').trim();
+  }}
+
+  // ── Stop an inflight send request ─────────────────────────────────────
+  function stopMessage() {{
+    try {{
+      if (currentFetchController) {{
+        currentFetchController.abort();
+        currentFetchController = null;
+      }}
+      const stopBtn = document.getElementById('stop');
+      const sendBtn = document.getElementById('send');
+      if (stopBtn) {{ stopBtn.disabled = true; stopBtn.style.display = 'none'; }}
+      if (sendBtn) {{ sendBtn.disabled = false; sendBtn.style.display = 'flex'; }}
+    }} catch(e) {{ /* ignore */ }}
   }}
 
   // ── Strip raw tool-call text DeepSeek occasionally emits ─────────────────
@@ -1805,16 +1955,24 @@ def chat_ui():
   // ── Simple markdown renderer ───────────────────────────────────────────────
   function renderMarkdown(text) {{
     if (!text) return '';
+    // Safer renderer with fenced code block language capture.
     return text
       .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+      .replace(/```(\\w+)?\\n([\\s\\S]*?)```/g, function(_, lang, code) {{
+        const language = (lang || '').toLowerCase();
+        const langLabel = language ? '<div class="lang-label">' + language + '</div>' : '';
+        const codeEsc = code.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+        const cls = language ? 'language-' + language : '';
+        return '<pre class="code-block">' + langLabel + '<code class="' + cls + '">' + codeEsc + '</code></pre>';
+      }})
       .replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>')
       .replace(/\*(.+?)\*/g,'<em>$1</em>')
-      .replace(/`([^`]+)`/g,'<code>$1</code>')
+      .replace(/`([^`]+)`/g,'<code class="inline">$1</code>')
       .replace(/\\n/g,'<br>');
   }}
 
   // ── Render message ─────────────────────────────────────────────────────────
-  function appendMessage(role, text, extra, openLinks, exports, imageUrl) {{
+  function appendMessage(role, text, extra, openLinks, exports, imageUrl, excelTable) {{
     const row = document.createElement('div');
     row.className = 'msg-row ' + (role === 'user' ? 'user' : role === 'error' ? 'error' : 'assistant');
 
@@ -1838,6 +1996,15 @@ def chat_ui():
         bubble.appendChild(document.createTextNode(line));
       }});
     }}
+
+    // Run syntax highlighting if highlight.js is available
+    try {{
+      if (window.hljs) {{
+        bubble.querySelectorAll('pre code').forEach((block) => {{
+          try {{ hljs.highlightElement(block); }} catch(e) {{ /* ignore */ }}
+        }});
+      }}
+    }} catch(e) {{ /* ignore */ }}
 
     if (imageUrl) {{
       const img = document.createElement('img');
@@ -1868,6 +2035,42 @@ def chat_ui():
       bubble.appendChild(document.createElement('br'));
       bubble.appendChild(btn);
     }});
+
+    if (excelTable && Array.isArray(excelTable)) {{
+      excelTable.forEach(table => {{
+        const wrapper = document.createElement('div');
+        wrapper.className = 'data-table-wrapper';
+        const tbl = document.createElement('table');
+        tbl.className = 'data-table';
+        const thead = document.createElement('thead');
+        const headRow = document.createElement('tr');
+        (table.headers || []).forEach(h => {{
+          const th = document.createElement('th');
+          th.textContent = h;
+          headRow.appendChild(th);
+        }});
+        thead.appendChild(headRow);
+        tbl.appendChild(thead);
+
+        const tbody = document.createElement('tbody');
+        (table.rows || []).forEach(row => {{
+          const tr = document.createElement('tr');
+          const cells = Array.isArray(row) ? row.slice() : [row];
+          while (cells.length < (table.headers || []).length) cells.push('');
+          cells.forEach(cell => {{
+            const td = document.createElement('td');
+            td.textContent = cell == null ? '' : cell;
+            tr.appendChild(td);
+          }});
+          tbody.appendChild(tr);
+        }});
+        tbl.appendChild(tbody);
+
+        wrapper.appendChild(tbl);
+        bubble.appendChild(document.createElement('br'));
+        bubble.appendChild(wrapper);
+      }});
+    }}
 
     body.appendChild(bubble);
 
@@ -1925,13 +2128,17 @@ def chat_ui():
     msgs.appendChild(welcome);
   }}
 
-  document.getElementById('input').addEventListener('keydown', e => {{
-    if (e.key === 'Enter' && !e.shiftKey) {{ e.preventDefault(); sendMessage(); }}
-  }});
-  document.getElementById('input').addEventListener('input', function() {{
-    this.style.height = 'auto';
-    this.style.height = Math.min(this.scrollHeight, 140) + 'px';
-  }});
+  (function() {{
+    function setupInputListeners() {{
+      const inputEl = document.getElementById('input');
+      if (!inputEl) {{ console.warn('[DEBUG] input element not found when attaching listeners'); return; }}
+      inputEl.addEventListener('keydown', e => {{ if (e.key === 'Enter' && !e.shiftKey) {{ e.preventDefault(); sendMessage(); }} }});
+      inputEl.addEventListener('input', function() {{ this.style.height = 'auto'; this.style.height = Math.min(this.scrollHeight, 140) + 'px'; }});
+      console.log('[DEBUG] input listeners attached');
+    }}
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', setupInputListeners);
+    else setupInputListeners();
+  }})();
 
   // ── Config modal ───────────────────────────────────────────────────────────
   // ── DB Config modal ───────────────────────────────────────────────────────
@@ -2584,7 +2791,16 @@ def chat():
     """
     body    = request.get_json(silent=True) or {}
     message = (body.get("message") or "").strip()
+
+  
     print(">>>>>>>>>>>>>>>>>>>>>>>>>", message)
+
+
+
+
+
+
+    
     if not message:
         return jsonify({"error": "message is required"}), 400
 
@@ -2599,6 +2815,52 @@ def chat():
         return Response(resp_body, content_type="application/json; charset=utf-8")
     except Exception as e:
         _log.exception("Chat error")
+        return jsonify({"error": str(e)}), 500
+
+
+@app.post("/chat/direct")
+@login_required
+def chat_direct():
+  body       = request.get_json(silent=True) or {}
+  message    = (body.get("message") or "").strip()
+  session_id = body.get("session_id") or _new_session_id()
+  if not message:
+    return jsonify({"error": "message is required"}), 400
+
+  try:
+    file_id  = _extract_file_id(message, body)
+    has_file = bool(file_id)
+    user_content = message
+    if has_file:
+        user_content += (
+            f"\n\n[CSV/Excel IMPORT — file_id={file_id}]\n"
+            "MANDATORY: Call excel_query FIRST, then import ALL rows into Odoo.\n"
+            "Do NOT reply with only a plan — execute tools and finish the import in this turn."
+        )
+    route_msg = f"import csv odoo {message}" if has_file else message
+    agent, task_type, agent_label = route_agent(route_msg, get_odoo())
+    result = agent.chat([{"role": "user", "content": user_content}])
+    result["task_type"]  = task_type
+    result["agent_used"] = agent_label
+    if isinstance(result, dict):
+        excel_tables = []
+        for tc in result.get("tool_calls_made", []) or []:
+            if tc.get("tool") == "excel_query" and isinstance(tc.get("result"), dict):
+                r = tc["result"]
+                excel_tables.append({
+                    "headers": r.get("headers") or [],
+                    "rows": r.get("rows") or [],
+                    "total": r.get("total") or 0,
+                    "filename": r.get("filename") or "table",
+                })
+        if excel_tables:
+            result["excel_table"] = excel_tables
+    result["session_id"] = session_id
+    import json as _json
+    resp_body = _json.dumps(result, default=str, ensure_ascii=False)
+    return Response(resp_body, content_type="application/json; charset=utf-8")
+  except Exception as e:
+        _log.exception("Direct chat error")
         return jsonify({"error": str(e)}), 500
 
 
@@ -2625,6 +2887,8 @@ def chat_session():
     session_id = body.get("session_id") or _new_session_id()
     image_b64  = body.get("image_b64", "")
     image_mime = body.get("image_mime", "image/jpeg")
+    file_id    = _extract_file_id(message, body)
+    has_file   = bool(file_id)
 
     if not message:
         return jsonify({"error": "message is required"}), 400
@@ -2646,27 +2910,39 @@ def chat_session():
     else:
         user_content = message
 
-    # ── RAG context injection ──────────────────────────────────────────────────
-    try:
-        from .rag import search as _rag_search
-        rag_hits = _rag_search(message, n_results=4).get("results", [])
-        if rag_hits:
-            ctx_blocks = "\n\n".join(
-                f"[Source: {h['filename']}]\n{h['text']}" for h in rag_hits
-            )
-            user_content = (
-                f"<knowledge_base>\n{ctx_blocks}\n</knowledge_base>\n\n"
-                f"Use the knowledge above if relevant to answer:\n{user_content}"
-            )
-            _log.info("RAG: injected %d chunks for query '%s…'", len(rag_hits), message[:50])
-    except Exception as _rag_err:
-        _log.debug("RAG injection skipped: %s", _rag_err)
+    if has_file:
+        user_content += (
+            f"\n\n[CSV/Excel IMPORT — file_id={file_id}]\n"
+            "MANDATORY: Call excel_query FIRST, then import ALL rows into Odoo.\n"
+            "Do NOT reply with only a plan — execute tools and finish the import in this turn."
+        )
+
+    # ── RAG context injection (skip for file imports — keeps agent focused) ──
+    if not has_file:
+        try:
+            from .rag import search as _rag_search
+            rag_hits = _rag_search(message, n_results=4).get("results", [])
+            if rag_hits:
+                ctx_blocks = "\n\n".join(
+                    f"[Source: {h['filename']}]\n{h['text']}" for h in rag_hits
+                )
+                user_content = (
+                    f"<knowledge_base>\n{ctx_blocks}\n</knowledge_base>\n\n"
+                    f"Use the knowledge above if relevant to answer:\n{user_content}"
+                )
+                _log.info("RAG: injected %d chunks for query '%s…'", len(rag_hits), message[:50])
+        except Exception as _rag_err:
+            _log.debug("RAG injection skipped: %s", _rag_err)
 
     history.append({"role": "user", "content": user_content})
 
     try:
-        agent, task_type, agent_label = route_agent(message, get_odoo())
-        result = agent.chat(history)
+        route_msg = f"import csv odoo {message}" if has_file else message
+        agent, task_type, agent_label = route_agent(route_msg, get_odoo())
+        # File imports: use isolated single-turn context (like old /chat/direct)
+        # so prior chat history doesn't block tool execution.
+        agent_messages = [{"role": "user", "content": user_content}] if has_file else history
+        result = agent.chat(agent_messages)
         result['task_type']  = task_type
         result['agent_used'] = agent_label
 
@@ -2674,6 +2950,56 @@ def chat_session():
         _save_session(session_id, history)
 
         tool_calls = result.get("tool_calls_made") or []
+
+        # If any tool call returned Excel/CSV query results, append a
+        # plain-text fenced table to the assistant content so the UI shows
+        # all headers/columns (the model's summary may omit some columns).
+        try:
+          extra_tables = []
+          for tc in tool_calls:
+            if tc.get("tool") == "excel_query" and isinstance(tc.get("result"), dict):
+              r = tc.get("result")
+              headers = r.get("headers") or []
+              rows = r.get("rows") or []
+              total = r.get("total") or len(rows)
+              # Build a markdown-friendly table (pipe-separated) including all headers
+              # and the returned rows. Show up to 500 rows to avoid extremely large responses.
+              lines = []
+              # Header row
+              lines.append('| ' + ' | '.join(headers) + ' |')
+              # Separator
+              lines.append('| ' + ' | '.join(['---'] * len(headers)) + ' |')
+              # Rows
+              for rrow in rows[:500]:
+                # Ensure each row has same number of columns
+                cells = [str(c) if c is not None else '' for c in rrow]
+                # Pad if needed
+                if len(cells) < len(headers):
+                  cells += [''] * (len(headers) - len(cells))
+                lines.append('| ' + ' | '.join(cells) + ' |')
+              if total > len(rows):
+                lines.append(f'\n[Showing {len(rows)} of {total} rows]')
+              extra_tables.append('\n'.join(lines))
+          if extra_tables:
+            addon = ''
+            for t in extra_tables:
+              addon += '\n\n```text\n' + t + '\n```\n'
+            result['content'] = (result.get('content') or '') + addon
+        except Exception:
+          pass
+
+        excel_tables = []
+        for tc in tool_calls:
+            if tc.get("tool") == "excel_query" and isinstance(tc.get("result"), dict):
+                r = tc["result"]
+                excel_tables.append({
+                    "headers": r.get("headers") or [],
+                    "rows": r.get("rows") or [],
+                    "total": r.get("total") or 0,
+                    "filename": r.get("filename") or "table",
+                })
+        if excel_tables:
+            result["excel_table"] = excel_tables
 
         open_records = [
             tc["result"] for tc in tool_calls
@@ -2693,6 +3019,7 @@ def chat_session():
 
         import json as _json
         resp_body = _json.dumps(result, default=str, ensure_ascii=False)
+        print("...................resp_body",resp_body)
         return Response(resp_body, content_type="application/json; charset=utf-8")
 
     except Exception as e:
@@ -2712,6 +3039,17 @@ def _strip_rag_prefix(content):
     if isinstance(content, str):
         return _RAG_PREFIX_RE.sub("", content).strip()
     return content
+
+
+def _extract_file_id(message: str, body: dict | None = None) -> str:
+    """Return file_id from request body or embedded message hint."""
+    body = body or {}
+    fid = (body.get("file_id") or "").strip()
+    if fid:
+        return fid
+    import re as _re_fid
+    m = _re_fid.search(r'file_id[=:\s"]+([a-f0-9]{8,16})', message, _re_fid.I)
+    return m.group(1) if m else ""
 
 
 @app.get("/chat/session/<session_id>")

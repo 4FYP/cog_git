@@ -27,6 +27,10 @@ _MAX_TOOL_RESULT_CHARS = 8_000
 # cost again, and the 22 KB tool payload is sent over an already-open socket.
 _SESSION: requests.Session | None = None
 
+# Last DeepSeek call (for debug): {"payload_preview": ..., "headers": ..., "response_preview": ...}
+# Populated only when server debug is enabled.
+_LAST_DEEPSEEK_CALL: dict | None = None
+
 
 def _get_session() -> requests.Session:
     global _SESSION
@@ -239,13 +243,47 @@ class DeepSeekAgent:
             payload["tool_choice"] = "auto"
         try:
             # (connect_timeout, read_timeout) — global session keeps SSL alive
+            headers = {"Authorization": f"Bearer {self.api_key}",
+                       "Content-Type": "application/json"}
+            # Sanitize headers for logging (do not include the API key)
+            safe_headers = {k: v for k, v in headers.items() if k != "Authorization"}
+            try:
+                _log.debug("DeepSeek request headers (sanitized): %s", safe_headers)
+                # Log a preview of the messages to help compare chat vs command payloads
+                preview_msgs = payload.get("messages", [])[:5]
+                _log.debug("DeepSeek payload keys: %s; messages preview: %s",
+                           list(payload.keys()), json.dumps(preview_msgs, ensure_ascii=False)[:2000])
+                # Save a small debug copy for retrieval via the debug endpoint
+                global _LAST_DEEPSEEK_CALL
+                _LAST_DEEPSEEK_CALL = {
+                    "payload_keys": list(payload.keys()),
+                    "messages_preview": preview_msgs,
+                    "sanitized_headers": safe_headers,
+                    "response_preview": None,
+                    "status": "sent",
+                }
+            except Exception:
+                # best-effort logging — don't fail the request if logging breaks
+                pass
+
             resp = _get_session().post(
                 url,
-                headers={"Authorization": f"Bearer {self.api_key}",
-                         "Content-Type": "application/json"},
+                headers=headers,
                 json=payload,
                 timeout=(45, 300),
             )
+            try:
+                _log.debug("DeepSeek response status: %s", resp.status_code)
+                _log.debug("DeepSeek response preview: %s", resp.text[:20000])
+                # Update stored debug copy
+                try:
+                    _LAST_DEEPSEEK_CALL["response_preview"] = resp.text[:20000]
+                    _LAST_DEEPSEEK_CALL["status_code"] = resp.status_code
+                    _LAST_DEEPSEEK_CALL["status"] = "received"
+                except Exception:
+                    pass
+            except Exception:
+                pass
         except Exception as e:
             # Drop the stale session so the next request gets a fresh connection
             _SESSION = None

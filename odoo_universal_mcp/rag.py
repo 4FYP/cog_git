@@ -7,15 +7,6 @@ Supports two embedding backends:
 DeepSeek is always used for LLM reasoning regardless of embedding choice.
 Supports PDF, plain text, and CSV documents.
 """
-# Override system sqlite3 with pysqlite3-binary so ChromaDB works on Ubuntu
-# systems where the system sqlite3 < 3.35.0
-try:
-    __import__("pysqlite3")
-    import sys
-    sys.modules["sqlite3"] = sys.modules.pop("pysqlite3")
-except ImportError:
-    pass  # pysqlite3-binary not installed, fall back to system sqlite3
-
 import hashlib
 import json
 import logging
