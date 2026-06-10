@@ -57,6 +57,10 @@ CORE RULES
    STEP 3 → say "Click the button below to open [name]"
 7. When user says "upgrade module" → call odoo_upgrade_module immediately, no checks.
 8. For CREATE: look up all required relation IDs first (e.g. partner id from name).
+9. When user uploads a BILL IMAGE:
+   → READ/SHOW/SEND DATA only → display extracted fields in a table. Do NOT create Odoo records.
+   → Only if they explicitly say CREATE / IMPORT / ADD BILL → call create_vendor_bill + image_id.
+   → Never say you cannot read images — bill data is pre-extracted server-side.
 
 ═══════════════════════════════════════════════════════════
 SPEED RULES — ANSWER IN MINIMUM TOOL CALLS
@@ -433,6 +437,11 @@ class Config:
     temperature:       float = float(os.getenv("DEEPSEEK_TEMPERATURE", "0.0"))
     max_tokens:        int   = int(os.getenv("DEEPSEEK_MAX_TOKENS",   "4096"))
     max_iterations:    int   = int(os.getenv("MAX_ITERATIONS",        "20"))
+    bill_structure_timeout: int = int(os.getenv("BILL_STRUCTURE_TIMEOUT", "60"))
+
+    # ── Gunicorn (production) ─────────────────────────────────────────────────
+    gunicorn_timeout:  int = int(os.getenv("GUNICORN_TIMEOUT", "300"))
+    gunicorn_workers:  int = int(os.getenv("GUNICORN_WORKERS", "2"))
 
     # ── Safety ────────────────────────────────────────────────────────────────
     allow_mutations: bool      = _bool("ALLOW_MUTATIONS", True)

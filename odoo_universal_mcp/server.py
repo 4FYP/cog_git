@@ -877,6 +877,15 @@ def health():
     else:
         result["deepseek"] = {"status": "no_api_key"}
 
+    try:
+        from .bill_image import ocr_available
+        ocr_ok, ocr_msg = ocr_available()
+        result["bill_ocr"] = {"status": "ready" if ocr_ok else "unavailable", "detail": ocr_msg}
+        if not ocr_ok:
+            result["status"] = "degraded"
+    except Exception as e:
+        result["bill_ocr"] = {"status": "error", "error": str(e)}
+
     return jsonify(result)
 
 
@@ -1641,7 +1650,7 @@ def chat_ui():
         badge.innerHTML = '<img class="img-preview" src="' + dataUrl + '">'
           + '<span class="file-badge">🖼️ ' + file.name + '</span>'
           + ' <a href="#" onclick="clearFile();return false;" style="color:#f85149;font-size:.75rem">✕</a>';
-        document.getElementById('input').placeholder = 'Describe this image or ask a question about it…';
+        document.getElementById('input').placeholder = 'Send to read bill data — or type "create vendor bill in Odoo" to save it…';
       }} catch(e) {{
         badge.innerHTML = '<span class="file-badge" style="background:#3d1a1a;color:#f85149">⚠️ ' + e.message + '</span>';
       }}
@@ -1677,7 +1686,7 @@ def chat_ui():
     attachedImage = null;
     document.getElementById('fileBadge').innerHTML = '';
     document.getElementById('fileInput').value = '';
-    document.getElementById('input').placeholder = 'Ask anything, or attach a CSV/Excel file to import…';
+    document.getElementById('input').placeholder = 'Ask anything, attach a bill image or CSV/Excel file…';
   }}
 
   function toBase64(file) {{
@@ -1828,8 +1837,10 @@ def chat_ui():
   async function sendMessage() {{
     const input = document.getElementById('input');
     console.log('[DEBUG] sendMessage invoked, inputEl=', input);
-    const msg   = input ? input.value.trim() : '';
-    if (!msg) return;
+    let msg   = input ? input.value.trim() : '';
+    if (!msg && !attachedImage && !attachedFile) return;
+    if (!msg && attachedImage) msg = 'Read this bill and send me the data';
+    if (!msg && attachedFile)  msg = 'Import this file into Odoo';
 
     input.value = '';
     input.style.height = 'auto';
@@ -1846,6 +1857,10 @@ def chat_ui():
       userImageUrl = attachedImage.dataUrl;
       payload.image_b64  = attachedImage.b64;
       payload.image_mime = attachedImage.mime;
+      payload.image_name = attachedImage.name;
+      if (!payload.message || payload.message === msg) {{
+        payload.message = msg + '\\n\\n[Bill image attached]';
+      }}
       clearFile();
     }} else if (attachedFile) {{
       const fc = attachedFile;
@@ -2895,18 +2910,50 @@ def chat_session():
 
     history = _load_session(session_id)   # load from disk (empty list if new)
 
-    if image_b64:
-        # deepseek-chat is text-only; note the image but only pass the text
-        import base64 as _b64
-        raw = _b64.b64decode(image_b64)
-        size_kb = round(len(raw) / 1024, 1)
-        user_content = (
-            f"{message}\n\n"
-            f"[Note: The user also attached an image ({image_mime}, {size_kb} KB) "
-            f"but the current model ({cfg.deepseek_model}) does not support image analysis. "
-            f"Please answer based on the text above only, and let the user know that "
-            f"image analysis is not available with this model.]"
-        )
+    has_image = bool(image_b64)
+    bill_create = False
+    bill_extracted = None
+    if has_image:
+        from .bill_image import extract_bill_from_image, wants_bill_create, format_bill_extracted
+        bill_create = wants_bill_create(message)
+        img_name = (body.get("image_name") or "bill.jpg").strip()
+        bill_extracted = extract_bill_from_image(image_b64, image_mime, img_name)
+        if bill_extracted.get("error") and not bill_extracted.get("vendor_name"):
+            user_content = (
+                f"{message}\n\n"
+                f"[Bill image scan failed: {bill_extracted['error']}]\n"
+                "Tell the user: install tesseract (sudo apt install tesseract-ocr) "
+                "and pip install pillow pytesseract, or use a clearer bill photo."
+            )
+        elif not bill_create:
+            # Read-only: return formatted data — never call create_vendor_bill
+            read_reply = format_bill_extracted(bill_extracted)
+            history.append({"role": "user", "content": message})
+            history.append({"role": "assistant", "content": read_reply})
+            _save_session(session_id, history)
+            return jsonify({
+                "content": read_reply,
+                "tool_calls_made": [],
+                "iterations": 0,
+                "error": None,
+                "session_id": session_id,
+                "history_length": len(history),
+                "bill_read_only": True,
+            })
+        else:
+            import json as _json_img
+            bill_json = _json_img.dumps(
+                {k: v for k, v in bill_extracted.items() if k not in ("b64",)},
+                ensure_ascii=False, indent=2,
+            )
+            image_id = bill_extracted.get("image_id", "")
+            user_content = (
+                f"{message}\n\n"
+                f"[VENDOR BILL extracted from uploaded image]\n{bill_json}\n\n"
+                f"MANDATORY: Call create_vendor_bill NOW with the extracted data.\n"
+                f"Use image_id=\"{image_id}\" to attach the bill image.\n"
+                f"Do NOT say you cannot read images — data is already extracted above."
+            )
     else:
         user_content = message
 
@@ -2917,8 +2964,8 @@ def chat_session():
             "Do NOT reply with only a plan — execute tools and finish the import in this turn."
         )
 
-    # ── RAG context injection (skip for file imports — keeps agent focused) ──
-    if not has_file:
+    # ── RAG context injection (skip for file/image imports — keeps agent focused) ──
+    if not has_file and not has_image:
         try:
             from .rag import search as _rag_search
             rag_hits = _rag_search(message, n_results=4).get("results", [])
@@ -2937,11 +2984,18 @@ def chat_session():
     history.append({"role": "user", "content": user_content})
 
     try:
-        route_msg = f"import csv odoo {message}" if has_file else message
+        if has_file:
+            route_msg = f"import csv odoo {message}"
+        elif has_image and bill_create:
+            route_msg = f"create vendor bill from image {message}"
+        else:
+            route_msg = message
         agent, task_type, agent_label = route_agent(route_msg, get_odoo())
-        # File imports: use isolated single-turn context (like old /chat/direct)
-        # so prior chat history doesn't block tool execution.
-        agent_messages = [{"role": "user", "content": user_content}] if has_file else history
+        # File/image imports: isolated context so prior chat history doesn't block tools.
+        agent_messages = (
+            [{"role": "user", "content": user_content}]
+            if (has_file or (has_image and bill_create)) else history
+        )
         result = agent.chat(agent_messages)
         result['task_type']  = task_type
         result['agent_used'] = agent_label
@@ -3593,6 +3647,18 @@ def main():
     _log.info("  MCP   → http://%s:%s/mcp", cfg.host, cfg.port)
     _log.info("  Chat  → http://%s:%s/chat", cfg.host, cfg.port)
     _log.info("  Mode  → multi-user / per-session OdooClient pool (TTL=%ds)", _POOL_TTL)
+    _log.info("  Prod  → use ./run_gunicorn.sh  (GUNICORN_TIMEOUT=%ds recommended)",
+              cfg.gunicorn_timeout)
+
+    try:
+        from .bill_image import ocr_available
+        ocr_ok, ocr_msg = ocr_available()
+        if ocr_ok:
+            _log.info("  Bill OCR → ready (tesseract + DeepSeek)")
+        else:
+            _log.warning("  Bill OCR → not ready: %s", ocr_msg)
+    except Exception as _ocr_e:
+        _log.warning("  Bill OCR → check failed: %s", _ocr_e)
 
     # Start background pool cleanup thread
     threading.Thread(target=_pool_cleanup_worker, daemon=True, name="pool-cleanup").start()

@@ -63,6 +63,10 @@ _IMPORT_KW = [
     'import', 'upload csv', 'upload file', 'load csv', 'from csv',
     'from excel', 'into odoo', 'into the odoo',
 ]
+_BILL_IMAGE_KW = [
+    'vendor bill', 'bill image', 'bill from image', 'supplier bill',
+    'create bill', 'scan bill', 'bill photo', 'invoice image',
+]
 
 
 def classify_task(message: str) -> str:
@@ -82,6 +86,8 @@ def classify_task(message: str) -> str:
     if any(w in msg for w in _EXPORT_KW):
         return 'analytics'
     if any(w in msg for w in _IMPORT_KW):
+        return 'write_action'
+    if any(w in msg for w in _BILL_IMAGE_KW):
         return 'write_action'
     if any(w in msg for w in _SIMPLE_KW):
         return 'simple_query'

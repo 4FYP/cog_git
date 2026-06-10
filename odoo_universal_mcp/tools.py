@@ -467,6 +467,24 @@ TOOL_DEFINITIONS = [
         "journal_type": _s("Journal type: bank (default) or cash")},
        ["file_id", "amount_col"]),
 
+    _f("create_vendor_bill",
+       "Create a vendor bill (in_invoice / supplier bill) in Odoo from extracted bill data. "
+       "Finds vendor by name or creates a new supplier. Attaches bill image if image_id given.",
+       {"vendor_name":    _s("Vendor / supplier company name"),
+        "invoice_number": _s("Vendor invoice or bill reference number"),
+        "invoice_date":   _s("Invoice date YYYY-MM-DD"),
+        "due_date":       _s("Due date YYYY-MM-DD (optional)"),
+        "lines":          {"type": "array", "items": {"type": "object"},
+                           "description": "Line items: description, quantity, unit_price, amount"},
+        "total_amount":   _n("Total if no line items provided"),
+        "image_id":       _s("image_id from bill scan to attach on the vendor bill")},
+       ["vendor_name"]),
+
+    _f("scan_bill_image",
+       "Re-scan a stored bill image by image_id and return extracted vendor bill fields.",
+       {"image_id": _s("image_id from uploaded bill image")},
+       ["image_id"]),
+
     _f("create_excel_file",
        "Create a downloadable Excel (.xlsx) file from provided headers and rows.",
        {"headers":  {"type": "array", "items": {"type": "string"}, "description": "Column headers"},
@@ -560,6 +578,8 @@ def _dispatch(name, args, client, allow_mutations, blocked):
     if name == "excel_query":              return _excel_query(args)
     if name == "pay_invoice":              _mut(allow_mutations); return _pay_invoice(args, client, allow_mutations)
     if name == "reconcile_bank_statement": _mut(allow_mutations); return _reconcile_bank_statement(args, client, allow_mutations)
+    if name == "create_vendor_bill":       _mut(allow_mutations); return _create_vendor_bill(args, client, allow_mutations)
+    if name == "scan_bill_image":          return _scan_bill_image(args)
     if name == "create_excel_file":        return _create_excel_file(args)
     if name == "rag_search":               return _rag_search(args, client)
     raise ValueError(f"Unknown tool: {name}")
@@ -2102,6 +2122,150 @@ def _excel_query(args):
         "returned": len(page),
         "offset":   offset,
     }
+
+
+def _find_or_create_vendor(client, name: str, vat: str = "") -> int:
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("vendor_name is required")
+    partners = client.search_read(
+        "res.partner",
+        [["name", "ilike", name], ["supplier_rank", ">", 0]],
+        ["id", "name"],
+        limit=1,
+    )
+    if not partners:
+        partners = client.search_read(
+            "res.partner",
+            [["name", "ilike", name]],
+            ["id", "name"],
+            limit=1,
+        )
+    if partners:
+        pid = partners[0]["id"]
+        client.write("res.partner", [pid], {"supplier_rank": 1})
+        return pid
+    vals = {"name": name, "supplier_rank": 1, "company_type": "company"}
+    if vat:
+        vals["vat"] = vat
+    return client.create("res.partner", vals)
+
+
+def _default_purchase_account_id(client) -> int | None:
+    journals = client.search_read(
+        "account.journal",
+        [["type", "=", "purchase"]],
+        ["default_account_id"],
+        limit=1,
+    )
+    if journals and journals[0].get("default_account_id"):
+        return journals[0]["default_account_id"][0]
+    accounts = client.search_read(
+        "account.account",
+        [["account_type", "=", "expense"]],
+        ["id"],
+        limit=1,
+    )
+    return accounts[0]["id"] if accounts else None
+
+
+def _create_vendor_bill(args, client, allow_mutations):
+    if not allow_mutations:
+        raise PermissionError("Mutations are disabled.")
+    from .bill_image import get_image
+
+    vendor_name    = (args.get("vendor_name") or "").strip()
+    invoice_number = (args.get("invoice_number") or "").strip()
+    invoice_date   = (args.get("invoice_date") or "").strip() or str(date.today())
+    due_date       = (args.get("due_date") or "").strip()
+    image_id       = (args.get("image_id") or "").strip()
+    lines          = args.get("lines") or []
+    total_amount   = args.get("total_amount")
+
+    partner_id = _find_or_create_vendor(client, vendor_name, args.get("vendor_vat", ""))
+    account_id = _default_purchase_account_id(client)
+
+    invoice_lines = []
+    if lines:
+        for line in lines:
+            desc  = (line.get("description") or line.get("name") or "Bill line").strip()
+            qty   = float(line.get("quantity") or 1)
+            price = float(line.get("unit_price") or line.get("amount") or 0)
+            if not price and line.get("amount"):
+                price = float(line["amount"]) / max(qty, 1)
+            lv = {"name": desc, "quantity": qty, "price_unit": price}
+            if account_id:
+                lv["account_id"] = account_id
+            invoice_lines.append((0, 0, lv))
+    elif total_amount:
+        lv = {
+            "name": invoice_number or f"Bill from {vendor_name}",
+            "quantity": 1,
+            "price_unit": float(total_amount),
+        }
+        if account_id:
+            lv["account_id"] = account_id
+        invoice_lines.append((0, 0, lv))
+    else:
+        return {"error": "Provide lines or total_amount for the vendor bill."}
+
+    move_vals = {
+        "move_type": "in_invoice",
+        "partner_id": partner_id,
+        "invoice_date": invoice_date,
+        "invoice_line_ids": invoice_lines,
+    }
+    if invoice_number:
+        move_vals["ref"] = invoice_number
+        move_vals["payment_reference"] = invoice_number
+    if due_date:
+        move_vals["invoice_date_due"] = due_date
+
+    bill_id = client.create("account.move", move_vals)
+    rows = client.read("account.move", [bill_id], ["name", "partner_id", "amount_total", "state"])
+    bill = rows[0] if rows else {}
+
+    attachment = None
+    if image_id:
+        img = get_image(image_id)
+        if img:
+            att_id = client.create("ir.attachment", {
+                "name": img.get("filename") or "bill.jpg",
+                "type": "binary",
+                "datas": img["b64"],
+                "res_model": "account.move",
+                "res_id": bill_id,
+                "mimetype": img.get("mime") or "image/jpeg",
+            })
+            attachment = att_id
+
+    result = {
+        "success": True,
+        "bill_id": bill_id,
+        "bill_number": bill.get("name", ""),
+        "vendor": bill.get("partner_id", [None, vendor_name])[1] if bill.get("partner_id") else vendor_name,
+        "amount_total": bill.get("amount_total"),
+        "state": bill.get("state", "draft"),
+        "attachment_id": attachment,
+        "message": f"Vendor bill {bill.get('name', bill_id)} created as draft.",
+    }
+    try:
+        from .config import cfg as _cfg
+        result["open_url"] = (
+            f"{_cfg.odoo_browser_url}/web#model=account.move&id={bill_id}&view_type=form"
+        )
+    except Exception:
+        pass
+    return result
+
+
+def _scan_bill_image(args):
+    from .bill_image import get_image, extract_bill_from_image
+    image_id = (args.get("image_id") or "").strip()
+    img = get_image(image_id)
+    if not img:
+        return {"error": f"image_id '{image_id}' not found. Please re-upload the bill image."}
+    return extract_bill_from_image(img["b64"], img.get("mime", "image/jpeg"), img.get("filename", "bill.jpg"))
 
 
 def _pay_invoice(args, client, allow_mutations):
