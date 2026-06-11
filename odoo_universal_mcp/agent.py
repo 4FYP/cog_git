@@ -4,6 +4,7 @@ DeepSeek agentic loop — stateless, session history managed by the caller.
 Receives a list of messages, calls DeepSeek with tool definitions, executes
 tool calls via OdooClient, and loops until a final text answer is produced.
 """
+from __future__ import annotations
 import json
 import logging
 

@@ -2,6 +2,7 @@
 Project management — stores per-user named Odoo DB + GitHub configurations.
 Each project = one Odoo DB connection + one GitHub repo.
 """
+from __future__ import annotations
 import json
 import threading
 from datetime import datetime

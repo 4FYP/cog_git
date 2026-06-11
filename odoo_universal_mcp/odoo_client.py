@@ -8,6 +8,7 @@ Endpoints used:
   /xmlrpc/2/common  → version info, authentication
   /xmlrpc/2/object  → model method calls (execute_kw)
 """
+from __future__ import annotations
 import logging
 import xmlrpc.client
 from functools import cached_property
