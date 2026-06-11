@@ -1914,7 +1914,7 @@ def chat_ui():
       userDisplay = msg + '\\n📄 ' + fc.filename + ' (' + fc.total + ' rows, ' + fc.headers.length + ' cols)';
       payload.file_id = fc.file_id;
       const msgLower = msg.toLowerCase();
-      const readKw   = ['read','show','display','send me','what is in','what\'s in','check','preview','view','print','tell me','give me'];
+      const readKw   = ['read','show','display','send me','what is in',"what's in",'check','preview','view','print','tell me','give me'];
       const createKw = ['import','create','add ','save','insert','upload to','banavo','create karo'];
       const wantsRead   = readKw.some(k => msgLower.includes(k));
       const wantsCreate = createKw.some(k => msgLower.includes(k));
