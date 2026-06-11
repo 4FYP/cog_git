@@ -26,6 +26,26 @@ from .config import cfg
 _log = logging.getLogger(__name__)
 
 _IMAGE_STORE: dict[str, dict] = {}
+_IMAGE_STORE_FILE = Path(__file__).parent.parent / ".image_store.json"
+
+
+def _load_image_store():
+    global _IMAGE_STORE
+    try:
+        if _IMAGE_STORE_FILE.exists():
+            _IMAGE_STORE = json.loads(_IMAGE_STORE_FILE.read_text())
+    except Exception:
+        _IMAGE_STORE = {}
+
+
+def _save_image_store():
+    try:
+        _IMAGE_STORE_FILE.write_text(json.dumps(_IMAGE_STORE, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+_load_image_store()
 
 # ── PaddleOCR singleton (loaded once) ─────────────────────────────────────────
 _paddle_ocr = None
@@ -82,10 +102,16 @@ def store_image(image_id: str, filename: str, b64: str, mime: str):
         "b64":      b64,
         "mime":     mime or "image/jpeg",
     }
+    _save_image_store()
 
 
 def get_image(image_id: str) -> dict | None:
-    return _IMAGE_STORE.get(image_id)
+    entry = _IMAGE_STORE.get(image_id)
+    if not entry:
+        # Another gunicorn worker may have stored it — reload from disk
+        _load_image_store()
+        entry = _IMAGE_STORE.get(image_id)
+    return entry
 
 
 # ── Bill create keywords ───────────────────────────────────────────────────────

@@ -2154,6 +2154,10 @@ def _excel_query(args):
 
     entry = _EXCEL_STORE.get(file_id)
     if not entry:
+        # Another gunicorn worker may have saved it to disk — reload and retry
+        _load_excel_store()
+        entry = _EXCEL_STORE.get(file_id)
+    if not entry:
         return {"error": f"file_id '{file_id}' not found. Please re-upload the file."}
 
     headers = entry["headers"]
