@@ -1908,14 +1908,20 @@ def chat_ui():
       const fc = attachedFile;
       userDisplay = msg + '\\n📄 ' + fc.filename + ' (' + fc.total + ' rows, ' + fc.headers.length + ' cols)';
       payload.file_id = fc.file_id;
+      const msgLower = msg.toLowerCase();
+      const readKw   = ['read','show','display','send me','what is in','what\'s in','check','preview','view','print','tell me','give me'];
+      const createKw = ['import','create','add ','save','insert','upload to','banavo','create karo'];
+      const wantsRead   = readKw.some(k => msgLower.includes(k));
+      const wantsCreate = createKw.some(k => msgLower.includes(k));
+      const readOnly = wantsRead && !wantsCreate;
+      payload.read_only_file = readOnly;
       payload.message = msg + '\\n\\n'
         + '[Excel file attached: **' + fc.filename + '**]\\n'
         + 'Rows: ' + fc.total + ' | Columns (' + fc.headers.length + '): ' + fc.headers.join(', ') + '\\n'
         + 'file_id: ' + fc.file_id + '\\n\\n'
-        + 'IMPORT THIS FILE INTO ODOO NOW.\\n'
-        + 'Step 1: call excel_query with file_id="' + fc.file_id + '" to read ALL rows.\\n'
-        + 'Step 2: create/import the records in Odoo (odoo_create etc.).\\n'
-        + 'Do NOT stop after saying you will read the file — execute the tools and complete the import.';
+        + (readOnly
+            ? 'READ ONLY — call excel_query with file_id="' + fc.file_id + '" and display the data as a table. DO NOT create any Odoo records.'
+            : 'Call excel_query with file_id="' + fc.file_id + '" to read ALL rows, then import/create the records in Odoo as requested.');
       clearFile();
     }}
 
@@ -2885,16 +2891,27 @@ def chat_direct():
     return jsonify({"error": "message is required"}), 400
 
   try:
-    file_id  = _extract_file_id(message, body)
-    has_file = bool(file_id)
+    file_id   = _extract_file_id(message, body)
+    has_file  = bool(file_id)
+    read_only = has_file and _file_read_only(message, body)
     user_content = message
     if has_file:
-        user_content += (
-            f"\n\n[CSV/Excel IMPORT — file_id={file_id}]\n"
-            "MANDATORY: Call excel_query FIRST, then import ALL rows into Odoo.\n"
-            "Do NOT reply with only a plan — execute tools and finish the import in this turn."
-        )
-    route_msg = f"import csv odoo {message}" if has_file else message
+        if read_only:
+            user_content += (
+                f"\n\n[Excel file attached — file_id={file_id}]\n"
+                "READ ONLY: call excel_query and display the data as a table. "
+                "DO NOT create any Odoo records."
+            )
+        else:
+            user_content += (
+                f"\n\n[CSV/Excel IMPORT — file_id={file_id}]\n"
+                "Call excel_query FIRST to read ALL rows, then create/import records in Odoo.\n"
+                "Do NOT reply with only a plan — execute tools and finish the import in this turn."
+            )
+    if has_file and not read_only:
+        route_msg = f"import csv odoo {message}"
+    else:
+        route_msg = message
     agent, task_type, agent_label = route_agent(route_msg, get_odoo())
     result = agent.chat([{"role": "user", "content": user_content}])
     result["task_type"]  = task_type
@@ -2946,6 +2963,7 @@ def chat_session():
     image_mime = body.get("image_mime", "image/jpeg")
     file_id    = _extract_file_id(message, body)
     has_file   = bool(file_id)
+    read_only  = has_file and _file_read_only(message, body)
 
     if not message:
         return jsonify({"error": "message is required"}), 400
@@ -2999,11 +3017,18 @@ def chat_session():
         user_content = message
 
     if has_file:
-        user_content += (
-            f"\n\n[CSV/Excel IMPORT — file_id={file_id}]\n"
-            "MANDATORY: Call excel_query FIRST, then import ALL rows into Odoo.\n"
-            "Do NOT reply with only a plan — execute tools and finish the import in this turn."
-        )
+        if read_only:
+            user_content += (
+                f"\n\n[Excel file attached — file_id={file_id}]\n"
+                "READ ONLY: call excel_query and display the data as a table. "
+                "DO NOT create any Odoo records."
+            )
+        else:
+            user_content += (
+                f"\n\n[CSV/Excel IMPORT — file_id={file_id}]\n"
+                "Call excel_query FIRST to read ALL rows, then create/import records in Odoo.\n"
+                "Do NOT reply with only a plan — execute tools and finish the import in this turn."
+            )
 
     # ── RAG context injection (skip for file/image imports — keeps agent focused) ──
     if not has_file and not has_image:
@@ -3025,7 +3050,7 @@ def chat_session():
     history.append({"role": "user", "content": user_content})
 
     try:
-        if has_file:
+        if has_file and not read_only:
             route_msg = f"import csv odoo {message}"
         elif has_image and bill_create:
             route_msg = f"create vendor bill from image {message}"
@@ -3134,6 +3159,23 @@ def _strip_rag_prefix(content):
     if isinstance(content, str):
         return _RAG_PREFIX_RE.sub("", content).strip()
     return content
+
+
+_FILE_READ_KW   = ("read", "show", "display", "send me", "what is in",
+                   "what's in", "check", "preview", "view", "print",
+                   "tell me", "give me", "jo", "batavo", "apo")
+_FILE_CREATE_KW = ("import", "create", "add to", "save", "insert",
+                   "upload to", "banavo", "create karo")
+
+
+def _file_read_only(message: str, body: dict | None = None) -> bool:
+    """True when the user wants to read/display a file, not import it."""
+    if (body or {}).get("read_only_file"):
+        return True
+    msg = message.lower()
+    wants_read   = any(k in msg for k in _FILE_READ_KW)
+    wants_create = any(k in msg for k in _FILE_CREATE_KW)
+    return wants_read and not wants_create
 
 
 def _extract_file_id(message: str, body: dict | None = None) -> str:
