@@ -821,20 +821,40 @@ def _search_partners(args, client):
         domain.append(["customer_rank", ">", 0])
     if args.get("is_supplier"):
         domain.append(["supplier_rank", ">", 0])
-    fields = ["name", "email", "phone", "mobile", "street",
+    fields = ["name", "email", "phone", "street",
               "city", "country_id", "customer_rank", "supplier_rank"]
     limit = int(args.get("limit") or 20)
-    return client.search_read("res.partner", domain, fields, limit)
+    rows = client.search_read("res.partner", domain, fields, limit)
+    # Try to add mobile separately — field may not exist in all Odoo versions
+    try:
+        ids = [r["id"] for r in rows if "id" in r]
+        if ids:
+            mobile_rows = client.read("res.partner", ids, ["id", "mobile"])
+            mobile_map = {r["id"]: r.get("mobile") for r in mobile_rows}
+            for r in rows:
+                r["mobile"] = mobile_map.get(r.get("id"))
+    except Exception:
+        pass
+    return rows
 
 
 def _partner_details(args, client):
     pid = int(args["partner_id"])
-    rows = client.read("res.partner", [pid],
-                       ["name", "email", "phone", "mobile", "street", "street2",
-                        "city", "zip", "country_id", "state_id", "vat", "ref",
-                        "customer_rank", "supplier_rank", "company_type",
-                        "parent_id", "child_ids", "comment"])
-    return rows[0] if rows else {"error": f"Partner {pid} not found"}
+    base_fields = ["name", "email", "phone", "street", "street2",
+                   "city", "zip", "country_id", "state_id", "vat", "ref",
+                   "customer_rank", "supplier_rank", "company_type",
+                   "parent_id", "child_ids", "comment"]
+    rows = client.read("res.partner", [pid], base_fields)
+    if not rows:
+        return {"error": f"Partner {pid} not found"}
+    row = rows[0]
+    try:
+        mob = client.read("res.partner", [pid], ["id", "mobile"])
+        if mob:
+            row["mobile"] = mob[0].get("mobile")
+    except Exception:
+        pass
+    return row
 
 
 def _search_sales(args, client):
