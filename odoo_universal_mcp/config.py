@@ -105,6 +105,13 @@ CRITICAL: Use the query templates below FIRST before any discovery calls.
 - NEVER search for a partner/product more than once — reuse the ID from the first result.
 - If you already have the partner_id or product_id from earlier in the conversation, use it directly.
 
+⚠ RECORD NOT FOUND RULE:
+- If a tool returns {"error": "Record(s) not found: ..."} → STOP immediately.
+- Tell the user: "Record not found — it may have been deleted already or the ID is wrong.
+  Please check in Odoo and confirm the correct record."
+- Do NOT retry the same delete/update with different IDs.
+- Do NOT make more tool calls after a not-found error.
+
 ═══════════════════════════════════════════════════════════
 DEVELOPMENT / FILE MODIFICATION RULES
 ═══════════════════════════════════════════════════════════

@@ -618,8 +618,12 @@ def _search(args, client, blocked):
 def _read(args, client, blocked):
     model  = args["model"]
     _check(model, client, blocked)
+    ids    = args["ids"]
     fields = args.get("fields") or None
-    return client.read(model, args["ids"], fields)
+    rows   = client.read(model, ids, fields)
+    if not rows:
+        return {"error": f"Record(s) not found: model={model}, ids={ids}. They may have been deleted already."}
+    return rows
 
 
 def _count(args, client, blocked):
@@ -646,6 +650,12 @@ def _write(args, client, blocked):
     model = args["model"]
     _check(model, client, blocked)
     ids   = args["ids"]
+    # Verify records exist before writing
+    existing = client.search_read(model, [["id", "in", ids]], ["id"], limit=len(ids))
+    found_ids = [r["id"] for r in existing]
+    missing   = [i for i in ids if i not in found_ids]
+    if missing:
+        return {"error": f"Record(s) not found: {model} IDs {missing}. Cannot update records that do not exist."}
     client.write(model, ids, args["values"])
     return {"success": True, "updated_ids": ids, "count": len(ids)}
 
@@ -654,6 +664,17 @@ def _delete(args, client, blocked):
     model = args["model"]
     _check(model, client, blocked)
     ids   = args["ids"]
+    # Verify records exist before deleting
+    existing = client.search_read(model, [["id", "in", ids]], ["id", "display_name"], limit=len(ids))
+    found_ids = [r["id"] for r in existing]
+    missing   = [i for i in ids if i not in found_ids]
+    if missing and not found_ids:
+        return {"error": f"Record(s) not found: {model} IDs {ids}. They may have been deleted already or never existed."}
+    if missing:
+        # Delete only the ones that exist, warn about missing
+        client.unlink(model, found_ids)
+        return {"success": True, "deleted_ids": found_ids, "count": len(found_ids),
+                "warning": f"IDs {missing} were not found and skipped."}
     client.unlink(model, ids)
     return {"success": True, "deleted_ids": ids, "count": len(ids)}
 
