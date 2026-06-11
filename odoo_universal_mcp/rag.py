@@ -66,10 +66,12 @@ def _get_store():
 
 class _RAGStore:
     def __init__(self):
-        import pysqlite3
         import sys
-
-        sys.modules["sqlite3"] = pysqlite3
+        try:
+            import pysqlite3
+            sys.modules["sqlite3"] = pysqlite3
+        except ImportError:
+            pass  # system sqlite3 may be recent enough; chromadb will raise if not
         import chromadb
         os.makedirs(_DB_PATH, exist_ok=True)
         self._client = chromadb.PersistentClient(path=_DB_PATH)
