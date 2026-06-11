@@ -107,6 +107,25 @@ def verify_user(username: str, password: str):
     return None
 
 
+def add_oauth_user(email: str, name: str, provider: str = "google") -> dict:
+    """Create or return an OAuth user (no password — authenticated via provider)."""
+    username = email.strip().lower()
+    users = _load()
+    if username not in users:
+        users[username] = {
+            "password_hash": None,
+            "role":          "user",
+            "created_at":    datetime.utcnow().isoformat(),
+            "active":        True,
+            "oauth_provider": provider,
+            "display_name":  name,
+            "email":         email,
+        }
+        _save(users)
+        _log.info("OAuth user created: %s via %s", username, provider)
+    return {"username": username, "role": users[username].get("role", "user")}
+
+
 def ensure_default_admin():
     """Create default admin account if no users exist."""
     users = _load()

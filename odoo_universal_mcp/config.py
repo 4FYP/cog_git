@@ -490,6 +490,10 @@ class Config:
     secret_key:    str  = os.getenv("SECRET_KEY", "") or _stable_secret_key()
     api_token:     str  = os.getenv("API_TOKEN",  "")   # token for /mcp and /v1 API clients
 
+    # ── Google OAuth ──────────────────────────────────────────────────────────
+    google_client_id:     str = os.getenv("GOOGLE_CLIENT_ID",     "")
+    google_client_secret: str = os.getenv("GOOGLE_CLIENT_SECRET", "")
+
     # ── System prompt (can be overridden via env) ─────────────────────────────
     system_prompt: str = os.getenv("SYSTEM_PROMPT", SYSTEM_PROMPT)
 

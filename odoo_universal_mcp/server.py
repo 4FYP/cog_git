@@ -474,6 +474,16 @@ _SPLIT_CSS = """
     .divider{{display:flex;align-items:center;gap:.7rem;margin:1.2rem 0}}
     .divider hr{{flex:1;border:none;border-top:1px solid #e5e7eb}}
     .divider span{{font-size:.73rem;color:#9ca3af}}
+    .google-btn{{display:flex;align-items:center;justify-content:center;gap:.65rem;
+                 width:100%;border:1.5px solid #e0e0e0;border-radius:8px;
+                 padding:.68rem;font-size:.9rem;font-weight:500;color:#3c4043;
+                 background:#fff;cursor:pointer;text-decoration:none;
+                 transition:border-color .15s,box-shadow .15s;margin-top:.6rem}}
+    .google-btn:hover{{border-color:#6366f1;box-shadow:0 0 0 3px rgba(99,102,241,.08)}}
+    .google-btn svg{{flex-shrink:0}}
+    .or-divider{{display:flex;align-items:center;gap:.7rem;margin:1.3rem 0 .4rem}}
+    .or-divider hr{{flex:1;border:none;border-top:1px solid #e5e7eb}}
+    .or-divider span{{font-size:.73rem;color:#9ca3af;font-weight:500}}
     @media(max-width:700px){{
       body{{flex-direction:column}}
       .lp{{padding:2rem 1.5rem;flex:none}}
@@ -619,6 +629,7 @@ _LOGIN_HTML = """<!DOCTYPE html>
              required placeholder="••••••••">
       <button class="btn" type="submit">Log In</button>
     </form>
+    {{google_button}}
   </div>
 </body>
 </html>""".format(css=_SPLIT_CSS, logo_url="/logo.gif")
@@ -712,6 +723,25 @@ def setup_post():
     return redirect("/login")
 
 
+_GOOGLE_BTN_HTML = """
+    <div class="or-divider"><hr><span>OR</span><hr></div>
+    <a href="/login/google" class="google-btn">
+      <svg width="18" height="18" viewBox="0 0 48 48">
+        <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/>
+        <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/>
+        <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/>
+        <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.18 1.48-4.97 2.31-8.16 2.31-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/>
+      </svg>
+      Continue with Google
+    </a>"""
+
+_GOOGLE_BTN_DISABLED = ""
+
+
+def _google_btn():
+    return _GOOGLE_BTN_HTML if cfg.google_client_id else _GOOGLE_BTN_DISABLED
+
+
 @app.get("/login")
 def login_page():
     if session.get("username") and not request.args.get("next"):
@@ -724,6 +754,7 @@ def login_page():
         db_name=session["setup_db"],
         odoo_url=session["setup_url"],
         error="",
+        google_button=_google_btn(),
     ), content_type="text/html")
 
 
@@ -736,6 +767,7 @@ def login_post():
         return Response(_LOGIN_HTML.format(
             db_name="", odoo_url="",
             error=f'<div class="error">{msg}</div>',
+            google_button=_google_btn(),
         ), content_type="text/html", status=401)
 
     if not username or not password:
@@ -774,6 +806,60 @@ def logout():
     if user:
         _log.info("Logout: %s", user)
     return redirect("/login")
+
+
+# ─────────────────────────── Google OAuth ─────────────────────────────────────
+
+def _get_google_oauth():
+    """Lazy-create the Google OAuth client (only when credentials are configured)."""
+    if not cfg.google_client_id or not cfg.google_client_secret:
+        return None
+    try:
+        from authlib.integrations.flask_client import OAuth as _OAuth
+        _oa = _OAuth(app)
+        return _oa.register(
+            name="google",
+            client_id=cfg.google_client_id,
+            client_secret=cfg.google_client_secret,
+            server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
+            client_kwargs={"scope": "openid email profile"},
+        )
+    except ImportError:
+        _log.warning("authlib not installed — Google OAuth unavailable. Run: pip install authlib")
+        return None
+
+
+@app.get("/login/google")
+def google_login():
+    google = _get_google_oauth()
+    if not google:
+        return redirect("/login")
+    redirect_uri = url_for("google_callback", _external=True)
+    return google.authorize_redirect(redirect_uri)
+
+
+@app.get("/login/google/callback")
+def google_callback():
+    from .auth import add_oauth_user
+    google = _get_google_oauth()
+    if not google:
+        return redirect("/login")
+    try:
+        token = google.authorize_access_token()
+        user_info = token.get("userinfo") or {}
+        email = (user_info.get("email") or "").strip().lower()
+        name  = user_info.get("name") or email
+        if not email:
+            return redirect("/login")
+        user = add_oauth_user(email, name, provider="google")
+        session["username"] = user["username"]
+        session["role"]     = user["role"]
+        session.permanent   = True
+        _log.info("Google login: %s", email)
+        return redirect("/chat")
+    except Exception as e:
+        _log.warning("Google OAuth callback error: %s", e)
+        return redirect("/login")
 
 
 @app.post("/connect/test")
