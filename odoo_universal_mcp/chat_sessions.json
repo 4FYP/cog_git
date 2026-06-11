@@ -163,6 +163,26 @@
     ],
     "Test": [
       {
+        "id": "04cce06d20d4",
+        "title": "total number of the sale order",
+        "msgCount": 6
+      },
+      {
+        "id": "f3b7742d5dbf",
+        "title": "send  me in the group of amount",
+        "msgCount": 10
+      },
+      {
+        "id": "46f60040b01a",
+        "title": "send me the data of this bll",
+        "msgCount": 6
+      },
+      {
+        "id": "87cbc33066b5",
+        "title": "send me the discount value of this bill",
+        "msgCount": 6
+      },
+      {
         "id": "2880182255c3",
         "title": "import this reocrds in the odoo",
         "msgCount": 2
@@ -216,6 +236,34 @@
         "id": "93721f1438f1",
         "title": "hello\\",
         "msgCount": 2
+      }
+    ],
+    "TEST PROJECT": [
+      {
+        "id": "d3b7def305de",
+        "title": "send me the bar chart of the invoices",
+        "msgCount": 4
+      }
+    ],
+    "Test one": [
+      {
+        "id": "bef686db19ae",
+        "title": "checked again the sales module not insta\u2026",
+        "msgCount": 10
+      }
+    ],
+    "Test 1111": [
+      {
+        "id": "30bdfda20149",
+        "title": "which data base you are ussing",
+        "msgCount": 18
+      }
+    ],
+    "Test 2222": [
+      {
+        "id": "10b2812295a2",
+        "title": "send me bills",
+        "msgCount": 6
       }
     ]
   }

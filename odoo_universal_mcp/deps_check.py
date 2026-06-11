@@ -17,16 +17,17 @@ def check_all() -> dict:
         ("requests", "requests"),
         ("gunicorn", "gunicorn"),
         ("PIL", "pillow"),
-        ("pytesseract", "pytesseract"),
+        ("paddleocr", "paddleocr"),
+        ("paddle", "paddlepaddle"),
         ("openpyxl", "openpyxl"),
     ):
         items[label] = {"ok": _py(pkg), "type": "pip", "install": f"pip install {label}"}
 
-    tess = shutil.which("tesseract")
-    items["tesseract-ocr"] = {
+    tess = shutil.which("paddleocr")
+    items["paddleocr"] = {
         "ok": bool(tess),
         "type": "apt",
-        "install": "sudo apt install -y tesseract-ocr",
+        "install": "pip install paddlepaddle paddleocr",
         "path": tess or "",
     }
 

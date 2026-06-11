@@ -1,16 +1,21 @@
 """
 Bill / invoice image extraction for vendor bill creation in Odoo.
 
-Pipeline (Option B — free, no vision API):
-  1. Tesseract OCR (pytesseract) on preprocessed image
+Pipeline (PaddleOCR + DeepSeek):
+  1. PaddleOCR extracts text from image (no Tesseract / no system dependency)
   2. DeepSeek structures OCR text into bill JSON
+
+Why PaddleOCR over Tesseract:
+  - Better Arabic / multilingual support (important for UAE/Saudi bills)
+  - Pure pip install — no sudo apt install needed on server
+  - Better accuracy on real-world invoice photos
+  - Handles rotated / skewed images automatically
 """
 import base64
 import io
 import json
 import logging
 import re
-import shutil
 import uuid
 
 import requests
@@ -21,6 +26,36 @@ _log = logging.getLogger(__name__)
 
 _IMAGE_STORE: dict[str, dict] = {}
 
+# ── PaddleOCR singleton (loaded once) ─────────────────────────────────────────
+_paddle_ocr = None
+
+
+def _get_paddle():
+    """Lazy-load PaddleOCR — loads model only on first call."""
+    global _paddle_ocr
+    if _paddle_ocr is None:
+        try:
+            from paddleocr import PaddleOCR
+            # lang='en' works for English + numbers
+            # lang='arabic' for Arabic bills — change via PADDLE_LANG env var
+            import os
+            lang = os.getenv("PADDLE_OCR_LANG", "en")
+            _paddle_ocr = PaddleOCR(
+                use_angle_cls=True,   # auto-rotate skewed images
+                lang=lang,
+                use_gpu=False,        # CPU mode — no CUDA needed on server
+                show_log=False,       # suppress paddle verbose logs
+            )
+            _log.info("PaddleOCR loaded — lang=%s", lang)
+        except ImportError:
+            raise ImportError(
+                "PaddleOCR not installed.\n"
+                "Run: pip install paddlepaddle paddleocr"
+            )
+    return _paddle_ocr
+
+
+# ── Bill JSON prompt ───────────────────────────────────────────────────────────
 _BILL_JSON_PROMPT = """You are an invoice/bill data extractor. Read the bill or invoice OCR text and return ONLY valid JSON (no markdown):
 {
   "vendor_name": "supplier/vendor company name",
@@ -38,17 +73,21 @@ _BILL_JSON_PROMPT = """You are an invoice/bill data extractor. Read the bill or 
 Use numbers only for amounts. If only a total is visible, put one line with that amount."""
 
 
+# ── Image store ────────────────────────────────────────────────────────────────
+
 def store_image(image_id: str, filename: str, b64: str, mime: str):
     _IMAGE_STORE[image_id] = {
         "filename": filename,
-        "b64": b64,
-        "mime": mime or "image/jpeg",
+        "b64":      b64,
+        "mime":     mime or "image/jpeg",
     }
 
 
 def get_image(image_id: str) -> dict | None:
     return _IMAGE_STORE.get(image_id)
 
+
+# ── Bill create keywords ───────────────────────────────────────────────────────
 
 _BILL_CREATE_KW = (
     "create", "make bill", "make a bill", "add bill", "import bill",
@@ -64,21 +103,22 @@ def wants_bill_create(message: str) -> bool:
     msg = (message or "").lower()
     if any(k in msg for k in _BILL_CREATE_KW):
         return True
-    # e.g. "import this bill in odoo"
     if "import" in msg and ("odoo" in msg or "bill" in msg):
         return True
     return False
 
 
+# ── Formatted output ───────────────────────────────────────────────────────────
+
 def format_bill_extracted(data: dict) -> str:
     """Formatted read-only summary — no Odoo record created."""
     lines = data.get("lines") or []
-    rows = []
+    rows  = []
     for i, ln in enumerate(lines, 1):
-        desc = ln.get("description") or ln.get("name") or "—"
-        qty = ln.get("quantity", 1)
+        desc  = ln.get("description") or ln.get("name") or "—"
+        qty   = ln.get("quantity",   1)
         price = ln.get("unit_price") or ln.get("amount") or 0
-        amt = ln.get("amount") or (float(qty) * float(price))
+        amt   = ln.get("amount")     or (float(qty) * float(price))
         rows.append(f"| {i} | {desc} | {qty} | {price} | {amt} |")
 
     table = (
@@ -87,8 +127,8 @@ def format_bill_extracted(data: dict) -> str:
         if rows else "_No line items detected._"
     )
     currency = data.get("currency") or ""
-    total = data.get("total_amount", "")
-    total_s = f"{currency} {total}".strip() if total != "" else "—"
+    total    = data.get("total_amount", "")
+    total_s  = f"{currency} {total}".strip() if total != "" else "—"
 
     return "\n".join([
         "Here is the data read from your bill image:\n",
@@ -105,27 +145,25 @@ def format_bill_extracted(data: dict) -> str:
     ])
 
 
-def ocr_available() -> tuple[bool, str]:
-    """Return (ok, message) for OCR readiness."""
-    try:
-        from PIL import Image  # noqa: F401
-        import pytesseract
-    except ImportError:
-        return False, "Run: pip install pillow pytesseract"
-    if not shutil.which("tesseract"):
-        return False, "Run: sudo apt install tesseract-ocr"
-    try:
-        pytesseract.get_tesseract_version()
-        return True, "ok"
-    except Exception as e:
-        return False, f"Tesseract error: {e}"
+# ── OCR availability check ─────────────────────────────────────────────────────
 
+def ocr_available() -> tuple[bool, str]:
+    """Return (ok, message) for PaddleOCR readiness."""
+    try:
+        import paddleocr  # noqa: F401
+        import paddle     # noqa: F401
+        return True, "ok"
+    except ImportError:
+        return False, "Run: pip install paddlepaddle paddleocr"
+
+
+# ── JSON parser ────────────────────────────────────────────────────────────────
 
 def _parse_json_response(text: str) -> dict:
     text = (text or "").strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
-        text = re.sub(r"\s*```$", "", text)
+        text = re.sub(r"\s*```$",          "", text)
     try:
         return json.loads(text)
     except json.JSONDecodeError:
@@ -135,68 +173,74 @@ def _parse_json_response(text: str) -> dict:
         raise
 
 
-def _preprocess_for_ocr(img):
-    """Improve OCR accuracy on phone photos of bills."""
-    from PIL import Image, ImageEnhance, ImageFilter, ImageOps
-
-    if img.mode not in ("RGB", "L"):
-        img = img.convert("RGB")
-
-    # Upscale small images; cap size so OCR stays fast on production servers
-    w, h = img.size
-    max_side = max(w, h)
-    if max_side > 2000:
-        scale = 2000 / max_side
-        img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
-        w, h = img.size
-    min_side = min(w, h)
-    if min_side < 900:
-        scale = 900 / min_side
-        img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
-
-    gray = ImageOps.grayscale(img)
-    gray = ImageEnhance.Contrast(gray).enhance(1.8)
-    gray = ImageEnhance.Sharpness(gray).enhance(1.5)
-    gray = gray.filter(ImageFilter.MedianFilter(size=3))
-    return gray
-
+# ── PaddleOCR extraction ───────────────────────────────────────────────────────
 
 def _ocr_bytes(raw: bytes) -> str:
+    """
+    Run PaddleOCR on image bytes and return extracted text.
+    PaddleOCR returns: [[[box, (text, confidence)], ...], ...]
+    """
     ok, msg = ocr_available()
     if not ok:
         raise RuntimeError(msg)
 
+    import numpy as np
     from PIL import Image
-    import pytesseract
 
-    img = Image.open(io.BytesIO(raw))
-    processed = _preprocess_for_ocr(img)
+    # Load image via PIL → numpy array (PaddleOCR expects numpy)
+    img   = Image.open(io.BytesIO(raw))
 
-    # Single fast pass (multiple PSM modes caused 30s+ gunicorn worker timeouts)
-    text = pytesseract.image_to_string(processed, config="--psm 6 -l eng")
-    text = (text or "").strip()
-    if not text:
-        text = pytesseract.image_to_string(processed, config="--psm 4 -l eng").strip()
-    return text
+    # Convert to RGB (PaddleOCR needs 3-channel)
+    if img.mode != "RGB":
+        img = img.convert("RGB")
 
+    # Resize large images — cap at 2000px for speed
+    w, h     = img.size
+    max_side = max(w, h)
+    if max_side > 2000:
+        scale = 2000 / max_side
+        img   = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
+
+    img_array = np.array(img)
+
+    ocr    = _get_paddle()
+    result = ocr.ocr(img_array, cls=True)
+
+    # Flatten results into plain text
+    lines = []
+    if result and result[0]:
+        for line in result[0]:
+            if line and len(line) >= 2:
+                text_info = line[1]
+                if text_info and len(text_info) >= 1:
+                    text       = text_info[0]
+                    confidence = text_info[1] if len(text_info) > 1 else 1.0
+                    # Only include text with confidence > 0.5
+                    if confidence > 0.5 and text.strip():
+                        lines.append(text.strip())
+
+    return "\n".join(lines)
+
+
+# ── DeepSeek structuring ───────────────────────────────────────────────────────
 
 def _structure_text_with_deepseek(text: str) -> dict:
     if not cfg.deepseek_api_key:
         raise RuntimeError("DEEPSEEK_API_KEY required to structure OCR text.")
     payload = {
-        "model": cfg.deepseek_model,
+        "model":    cfg.deepseek_model,
         "messages": [
-            {"role": "system", "content": _BILL_JSON_PROMPT},
-            {"role": "user", "content": f"Extract bill data from this OCR text:\n\n{text}"},
+            {"role": "system",  "content": _BILL_JSON_PROMPT},
+            {"role": "user",    "content": f"Extract bill data from this OCR text:\n\n{text}"},
         ],
         "temperature": 0.0,
-        "max_tokens": 2048,
+        "max_tokens":  2048,
     }
     resp = requests.post(
         f"{cfg.deepseek_api_base.rstrip('/')}/chat/completions",
         headers={
             "Authorization": f"Bearer {cfg.deepseek_api_key}",
-            "Content-Type": "application/json",
+            "Content-Type":  "application/json",
         },
         json=payload,
         timeout=(15, cfg.bill_structure_timeout),
@@ -206,13 +250,15 @@ def _structure_text_with_deepseek(text: str) -> dict:
     return _parse_json_response(content)
 
 
+# ── Main entry point ───────────────────────────────────────────────────────────
+
 def extract_bill_from_image(image_b64: str, mime: str = "image/jpeg",
                             filename: str = "bill.jpg") -> dict:
     """
-    Extract structured bill data from an image using OCR + DeepSeek.
+    Extract structured bill data from an image using PaddleOCR + DeepSeek.
     Returns dict with bill fields + image_id for attachment.
     """
-    raw = base64.b64decode(image_b64)
+    raw      = base64.b64decode(image_b64)
     image_id = uuid.uuid4().hex[:12]
     store_image(image_id, filename, image_b64, mime)
 
@@ -226,14 +272,14 @@ def extract_bill_from_image(image_b64: str, mime: str = "image/jpeg",
                 ),
                 "image_id": image_id,
             }
-        _log.info("Bill OCR extracted %d chars from %s", len(ocr_text), filename)
-        data = _structure_text_with_deepseek(ocr_text)
+        _log.info("PaddleOCR extracted %d chars from %s", len(ocr_text), filename)
+        data              = _structure_text_with_deepseek(ocr_text)
         data["ocr_preview"] = ocr_text[:500] + ("…" if len(ocr_text) > 500 else "")
     except Exception as e:
-        _log.warning("Bill extraction failed (ocr): %s", e)
+        _log.warning("Bill extraction failed (paddle ocr): %s", e)
         return {"error": str(e), "image_id": image_id}
 
-    data["image_id"] = image_id
-    data["extraction_method"] = "ocr"
-    data["filename"] = filename
+    data["image_id"]          = image_id
+    data["extraction_method"] = "paddleocr"
+    data["filename"]          = filename
     return data

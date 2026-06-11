@@ -504,11 +504,13 @@ TOOL_DEFINITIONS = [
 
 def execute_tool(name: str, args: dict, client,
                  allow_mutations: bool = True,
-                 blocked_models: list = None) -> tuple[dict, float]:
+                 blocked_models: list = None,
+                 extra_cfg: dict = None) -> tuple[dict, float]:
     blocked_models = blocked_models or []
+    extra_cfg      = extra_cfg or {}
     t0 = time.time()
     try:
-        result = _dispatch(name, args, client, allow_mutations, blocked_models)
+        result = _dispatch(name, args, client, allow_mutations, blocked_models, extra_cfg)
     except PermissionError as e:
         result = {"error": str(e)}
     except Exception as e:
@@ -517,7 +519,8 @@ def execute_tool(name: str, args: dict, client,
     return result, round(time.time() - t0, 3)
 
 
-def _dispatch(name, args, client, allow_mutations, blocked):
+def _dispatch(name, args, client, allow_mutations, blocked, extra_cfg=None):
+    ec = extra_cfg or {}
     # Generic ORM
     if name == "odoo_search":         return _search(args, client, blocked)
     if name == "odoo_read":           return _read(args, client, blocked)
@@ -525,7 +528,7 @@ def _dispatch(name, args, client, allow_mutations, blocked):
     if name == "odoo_create":         _mut(allow_mutations); return _create(args, client, blocked)
     if name == "odoo_write":          _mut(allow_mutations); return _write(args, client, blocked)
     if name == "odoo_delete":         _mut(allow_mutations); return _delete(args, client, blocked)
-    if name == "odoo_open_record":    return _open_record(args, client)
+    if name == "odoo_open_record":    return _open_record(args, client, ec)
     if name == "odoo_get_fields":     return _get_fields(args, client)
     if name == "odoo_call_method":    return _call_method(args, client, blocked, allow_mutations)
     if name == "odoo_aggregate":      return _aggregate(args, client, blocked)
@@ -553,27 +556,27 @@ def _dispatch(name, args, client, allow_mutations, blocked):
     if name == "odoo_install_module": _mut(allow_mutations); return _odoo_install_module(args, client)
     if name == "odoo_module_status":  return _odoo_module_status(args, client)
     # Dev / filesystem
-    if name == "dev_list_files":    return _dev_list_files(args)
-    if name == "dev_find_files":    return _dev_find_files(args)
-    if name == "dev_grep":          return _dev_grep(args)
-    if name == "dev_read_file":     return _dev_read_file(args)
-    if name == "dev_write_file":    _mut(allow_mutations); return _dev_write_file(args)
-    if name == "dev_patch_file":    _mut(allow_mutations); return _dev_patch_file(args)
+    if name == "dev_list_files":    return _dev_list_files(args, ec)
+    if name == "dev_find_files":    return _dev_find_files(args, ec)
+    if name == "dev_grep":          return _dev_grep(args, ec)
+    if name == "dev_read_file":     return _dev_read_file(args, ec)
+    if name == "dev_write_file":    _mut(allow_mutations); return _dev_write_file(args, ec)
+    if name == "dev_patch_file":    _mut(allow_mutations); return _dev_patch_file(args, ec)
     if name == "dev_upgrade_module": _mut(allow_mutations); return _dev_upgrade_module(args, client)
-    if name == "dev_add_field":      _mut(allow_mutations); return _dev_add_field(args, client)
-    if name == "dev_set_config":    return _dev_set_config(args, client)
+    if name == "dev_add_field":      _mut(allow_mutations); return _dev_add_field(args, client, ec)
+    if name == "dev_set_config":    return _dev_set_config(args, client, ec)
     # Git / GitHub
-    if name == "git_setup":         return _git_setup(args)
-    if name == "git_init_repo":     return _git_init_repo(args)
-    if name == "git_clone":         return _git_clone(args)
-    if name == "git_status":        return _git_status(args)
-    if name == "git_diff":          return _git_diff(args)
-    if name == "git_log":           return _git_log(args)
-    if name == "git_pull":          return _git_pull(args)
-    if name == "git_commit":        return _git_commit(args)
-    if name == "git_push":          return _git_push(args)
-    if name == "git_create_branch": return _git_create_branch(args)
-    if name == "git_checkout":      return _git_checkout(args)
+    if name == "git_setup":         return _git_setup(args, ec)
+    if name == "git_init_repo":     return _git_init_repo(args, ec)
+    if name == "git_clone":         return _git_clone(args, ec)
+    if name == "git_status":        return _git_status(args, ec)
+    if name == "git_diff":          return _git_diff(args, ec)
+    if name == "git_log":           return _git_log(args, ec)
+    if name == "git_pull":          return _git_pull(args, ec)
+    if name == "git_commit":        return _git_commit(args, ec)
+    if name == "git_push":          return _git_push(args, ec)
+    if name == "git_create_branch": return _git_create_branch(args, ec)
+    if name == "git_checkout":      return _git_checkout(args, ec)
     # Excel / payments
     if name == "excel_query":              return _excel_query(args)
     if name == "pay_invoice":              _mut(allow_mutations); return _pay_invoice(args, client, allow_mutations)
@@ -654,12 +657,18 @@ def _delete(args, client, blocked):
     return {"success": True, "deleted_ids": ids, "count": len(ids)}
 
 
-def _open_record(args, client):
+def _open_record(args, client, extra_cfg=None):
     from .config import cfg
     model     = args["model"]
     record_id = int(args["record_id"])
     label     = args.get("label") or f"Open record #{record_id}"
-    base_url  = cfg.odoo_browser_url
+    # Use per-user browser URL from extra_cfg, then client URL, then global cfg
+    ec        = extra_cfg or {}
+    base_url  = (
+        ec.get("odoo_browser_url")
+        or (client.url.rstrip("/") if client else None)
+        or cfg.odoo_browser_url
+    )
     url       = f"{base_url}/web#model={model}&id={record_id}&view_type=form"
     return {
         "type":      "open_record",
@@ -1166,21 +1175,22 @@ def _odoo_install_module(args, client):
 
 # ── Dev / filesystem implementations ─────────────────────────────────────────
 
-def _dev_resolve_path(raw: str) -> str:
+def _dev_resolve_path(raw: str, extra_cfg=None) -> str:
     """Return an absolute path. If raw is relative, resolve against ODOO_ADDONS_PATH."""
     from .config import cfg
     import os
     if os.path.isabs(raw):
         return raw
-    if cfg.odoo_addons_path:
-        return os.path.join(cfg.odoo_addons_path, raw)
+    addons = (extra_cfg or {}).get("odoo_addons_path") or cfg.odoo_addons_path
+    if addons:
+        return os.path.join(addons, raw)
     raise ValueError(
-        "Path is relative but ODOO_ADDONS_PATH is not set in .env. "
-        "Please provide an absolute path or set ODOO_ADDONS_PATH."
+        "Path is relative but ODOO_ADDONS_PATH is not set. "
+        "Please provide an absolute path or configure ODOO_ADDONS_PATH in your project settings."
     )
 
 
-def _dev_add_field(args, client=None):
+def _dev_add_field(args, client=None, extra_cfg=None):
     """
     Add a field to an Odoo model + form view in a single tool call.
     Steps: find module → patch/create model → patch/create view → fix manifest → upgrade.
@@ -1196,7 +1206,7 @@ def _dev_add_field(args, client=None):
     comodel      = (args.get("comodel") or "").strip()
     selection    = (args.get("selection") or "").strip()
 
-    addons = cfg.odoo_addons_path
+    addons = (extra_cfg or {}).get("odoo_addons_path") or cfg.odoo_addons_path
     if not addons or not os.path.isdir(addons):
         return {"error": f"ODOO_ADDONS_PATH not set or not found: {addons}"}
 
@@ -1448,9 +1458,9 @@ def _dev_add_field(args, client=None):
     }
 
 
-def _dev_list_files(args):
+def _dev_list_files(args, extra_cfg=None):
     import os
-    path = _dev_resolve_path(args.get("path") or "")
+    path = _dev_resolve_path(args.get("path") or "", extra_cfg)
     if not os.path.exists(path):
         return {"error": f"Path does not exist: {path}"}
     if os.path.isfile(path):
@@ -1465,9 +1475,9 @@ def _dev_list_files(args):
     return {"path": path, "files": entries, "count": len(entries)}
 
 
-def _dev_find_files(args):
+def _dev_find_files(args, extra_cfg=None):
     import os, fnmatch
-    base     = _dev_resolve_path(args.get("search_path") or "")
+    base     = _dev_resolve_path(args.get("search_path") or "", extra_cfg)
     pattern  = (args.get("filename_pattern") or "").strip()
     keyword  = (args.get("content_keyword")  or "").strip().lower()
 
@@ -1521,12 +1531,12 @@ def _dev_find_files(args):
     }
 
 
-def _dev_grep(args):
+def _dev_grep(args, extra_cfg=None):
     import os, fnmatch
     keyword      = (args.get("keyword") or "").strip()
     file_pattern = (args.get("file_pattern") or "").strip()
     ctx          = max(0, int(args.get("context_lines") or 2))
-    base         = _dev_resolve_path(args.get("search_path") or "")
+    base         = _dev_resolve_path(args.get("search_path") or "", extra_cfg)
 
     if not keyword:
         return {"error": "keyword is required"}
@@ -1572,9 +1582,9 @@ def _dev_grep(args):
     }
 
 
-def _dev_read_file(args):
+def _dev_read_file(args, extra_cfg=None):
     import os
-    path = _dev_resolve_path(args["file_path"])
+    path = _dev_resolve_path(args["file_path"], extra_cfg)
     if not os.path.exists(path):
         return {"error": f"File not found: {path}"}
     if not os.path.isfile(path):
@@ -1587,9 +1597,9 @@ def _dev_read_file(args):
     return {"file_path": path, "content": content, "size": size}
 
 
-def _dev_write_file(args):
+def _dev_write_file(args, extra_cfg=None):
     import os
-    path    = _dev_resolve_path(args["file_path"])
+    path    = _dev_resolve_path(args["file_path"], extra_cfg)
     content = args["content"]
     os.makedirs(os.path.dirname(path), exist_ok=True)
     existed = os.path.exists(path)
@@ -1603,9 +1613,9 @@ def _dev_write_file(args):
     }
 
 
-def _dev_patch_file(args):
+def _dev_patch_file(args, extra_cfg=None):
     import os
-    path     = _dev_resolve_path(args["file_path"])
+    path     = _dev_resolve_path(args["file_path"], extra_cfg)
     old_text = args["old_text"]
     new_text = args.get("new_text", "")
 
@@ -1701,9 +1711,11 @@ def _dev_upgrade_module(args, client=None):
         return {"error": f"Upgrade failed: {e}"}
 
 
-def _dev_set_config(args, client=None):
+def _dev_set_config(args, client=None, extra_cfg=None):
     import os
     from .config import cfg
+
+    ec = extra_cfg or {}
 
     # Map of argument name → (cfg attribute, env key)
     mapping = {
@@ -1718,20 +1730,25 @@ def _dev_set_config(args, client=None):
         val = args.get(arg_key, "").strip()
         if not val:
             continue
-        setattr(cfg, cfg_attr, val)
-        os.environ[env_key] = val
+        # Update per-user extra_cfg in-place so this request sees the new value
+        # immediately. Only fall back to mutating global cfg when no per-user
+        # context is available (legacy / single-user deployment).
+        if ec:
+            ec[arg_key] = val
+        else:
+            setattr(cfg, cfg_attr, val)
+            os.environ[env_key] = val
         updated[env_key] = val
 
     if not updated:
-        # Use session client values (project-aware) rather than global cfg
         active_db  = client.db       if client else cfg.odoo_db
         active_url = client.url      if client else cfg.odoo_url
         current = {
             "ODOO_URL":         active_url,
             "ODOO_DB":          active_db,
-            "ODOO_ADDONS_PATH": cfg.odoo_addons_path,
-            "ODOO_BIN":         cfg.odoo_bin,
-            "ODOO_PYTHON":      cfg.odoo_python,
+            "ODOO_ADDONS_PATH": ec.get("odoo_addons_path") or cfg.odoo_addons_path,
+            "ODOO_BIN":         ec.get("odoo_bin")         or cfg.odoo_bin,
+            "ODOO_PYTHON":      ec.get("odoo_python")      or cfg.odoo_python,
         }
         return {"message": "No values provided. Current dev config:", "current": current}
 
@@ -1776,47 +1793,52 @@ import subprocess as _sp
 import os as _os
 
 
-def _git_resolve_path(raw: str) -> str:
+def _git_resolve_path(raw: str, extra_cfg=None) -> str:
     from .config import cfg
+    addons = (extra_cfg or {}).get("odoo_addons_path") or cfg.odoo_addons_path
     if not raw:
-        return cfg.odoo_addons_path or _os.getcwd()
+        return addons or _os.getcwd()
     if _os.path.isabs(raw):
         return raw
-    if cfg.odoo_addons_path:
-        candidate = _os.path.join(cfg.odoo_addons_path, raw)
+    if addons:
+        candidate = _os.path.join(addons, raw)
         if _os.path.exists(candidate):
             return candidate
     return raw
 
 
-def _git_env():
+def _git_env(extra_cfg=None):
     """Return env dict with git credentials embedded via GIT_ASKPASS if token is set."""
     from .config import cfg
-    env = _os.environ.copy()
-    if cfg.github_token:
+    ec    = extra_cfg or {}
+    token = ec.get("github_token") or cfg.github_token
+    name  = ec.get("git_user_name") or cfg.git_user_name
+    env   = _os.environ.copy()
+    if token:
         env["GIT_ASKPASS"] = "echo"
-        env["GIT_USERNAME"] = cfg.git_user_name or "oauth2"
-        env["GIT_PASSWORD"] = cfg.github_token
-        env["GITHUB_TOKEN"] = cfg.github_token
+        env["GIT_USERNAME"] = name or "oauth2"
+        env["GIT_PASSWORD"] = token
+        env["GITHUB_TOKEN"] = token
     return env
 
 
-def _inject_token(url: str) -> str:
+def _inject_token(url: str, extra_cfg=None) -> str:
     """Embed PAT into HTTPS remote URL so push/pull work without interactive prompt."""
     from .config import cfg
-    if not cfg.github_token:
+    token = (extra_cfg or {}).get("github_token") or cfg.github_token
+    if not token:
         return url
     if url.startswith("https://") and "@" not in url:
-        url = url.replace("https://", f"https://oauth2:{cfg.github_token}@")
+        url = url.replace("https://", f"https://oauth2:{token}@")
     return url
 
 
-def _run_git(args_list: list, cwd: str) -> dict:
+def _run_git(args_list: list, cwd: str, extra_cfg=None) -> dict:
     try:
         r = _sp.run(
             ["git"] + args_list,
             cwd=cwd, capture_output=True, text=True, timeout=120,
-            env=_git_env(),
+            env=_git_env(extra_cfg),
         )
         return {
             "success":    r.returncode == 0,
@@ -1849,35 +1871,51 @@ def _save_env_keys(updates: dict):
         _log.warning("Could not save .env: %s", e)
 
 
-def _git_setup(args):
+def _git_setup(args, extra_cfg=None):
     from .config import cfg
+    ec      = extra_cfg or {}
     updates = {}
+
     if args.get("github_token"):
-        cfg.github_token = args["github_token"].strip()
-        _os.environ["GITHUB_TOKEN"] = cfg.github_token
-        updates["GITHUB_TOKEN"] = cfg.github_token
+        token = args["github_token"].strip()
+        if ec:
+            ec["github_token"] = token   # per-user — don't pollute global cfg
+        else:
+            cfg.github_token = token
+            _os.environ["GITHUB_TOKEN"] = token
+        updates["GITHUB_TOKEN"] = token
+
     if args.get("git_user_name"):
-        cfg.git_user_name = args["git_user_name"].strip()
-        _os.environ["GIT_USER_NAME"] = cfg.git_user_name
-        updates["GIT_USER_NAME"] = cfg.git_user_name
-        _sp.run(["git", "config", "--global", "user.name", cfg.git_user_name],
-                capture_output=True)
+        name = args["git_user_name"].strip()
+        if ec:
+            ec["git_user_name"] = name
+        else:
+            cfg.git_user_name = name
+            _os.environ["GIT_USER_NAME"] = name
+            _sp.run(["git", "config", "--global", "user.name", name], capture_output=True)
+        updates["GIT_USER_NAME"] = name
+
     if args.get("git_user_email"):
-        cfg.git_user_email = args["git_user_email"].strip()
-        _os.environ["GIT_USER_EMAIL"] = cfg.git_user_email
-        updates["GIT_USER_EMAIL"] = cfg.git_user_email
-        _sp.run(["git", "config", "--global", "user.email", cfg.git_user_email],
-                capture_output=True)
+        email = args["git_user_email"].strip()
+        if ec:
+            ec["git_user_email"] = email
+        else:
+            cfg.git_user_email = email
+            _os.environ["GIT_USER_EMAIL"] = email
+            _sp.run(["git", "config", "--global", "user.email", email], capture_output=True)
+        updates["GIT_USER_EMAIL"] = email
+
     if not updates:
         return {
             "message": "No values provided. Current git config:",
             "current": {
-                "GIT_USER_NAME":  cfg.git_user_name,
-                "GIT_USER_EMAIL": cfg.git_user_email,
-                "GITHUB_TOKEN":   "set" if cfg.github_token else "not set",
+                "GIT_USER_NAME":  ec.get("git_user_name")  or cfg.git_user_name,
+                "GIT_USER_EMAIL": ec.get("git_user_email") or cfg.git_user_email,
+                "GITHUB_TOKEN":   "set" if (ec.get("github_token") or cfg.github_token) else "not set",
             }
         }
-    _save_env_keys(updates)
+    if not ec:
+        _save_env_keys(updates)
     return {
         "success": True,
         "configured": list(updates.keys()),
@@ -1885,94 +1923,103 @@ def _git_setup(args):
     }
 
 
-def _git_init_repo(args):
-    path   = _git_resolve_path(args.get("path") or "")
-    remote = _inject_token(args.get("remote_url") or "")
+def _git_init_repo(args, extra_cfg=None):
+    from .config import cfg
+    ec     = extra_cfg or {}
+    path   = _git_resolve_path(args.get("path") or "", ec)
+    remote = _inject_token(args.get("remote_url") or "", ec)
     branch = args.get("branch") or "main"
 
     if not _os.path.exists(path):
         return {"error": f"Path does not exist: {path}"}
 
     results = []
-    r = _run_git(["init", "-b", branch], cwd=path)
+    r = _run_git(["init", "-b", branch], cwd=path, extra_cfg=ec)
     results.append(f"git init: {'ok' if r['success'] else r.get('stderr')}")
 
     if remote:
-        # Remove existing origin if present, then add
-        _run_git(["remote", "remove", "origin"], cwd=path)
-        r2 = _run_git(["remote", "add", "origin", remote], cwd=path)
+        _run_git(["remote", "remove", "origin"], cwd=path, extra_cfg=ec)
+        r2 = _run_git(["remote", "add", "origin", remote], cwd=path, extra_cfg=ec)
         results.append(f"git remote add origin: {'ok' if r2['success'] else r2.get('stderr')}")
 
-    from .config import cfg
-    if cfg.git_user_name:
-        _run_git(["config", "user.name", cfg.git_user_name], cwd=path)
-    if cfg.git_user_email:
-        _run_git(["config", "user.email", cfg.git_user_email], cwd=path)
+    name  = ec.get("git_user_name")  or cfg.git_user_name
+    email = ec.get("git_user_email") or cfg.git_user_email
+    if name:
+        _run_git(["config", "user.name",  name],  cwd=path, extra_cfg=ec)
+    if email:
+        _run_git(["config", "user.email", email], cwd=path, extra_cfg=ec)
 
     return {"success": True, "path": path, "branch": branch,
             "remote": remote, "steps": results}
 
 
-def _git_clone(args):
+def _git_clone(args, extra_cfg=None):
     from .config import cfg
-    remote      = _inject_token(args["remote_url"])
+    ec          = extra_cfg or {}
+    remote      = _inject_token(args["remote_url"], ec)
     folder_name = args.get("folder_name") or remote.rstrip("/").split("/")[-1].replace(".git", "")
-    base        = cfg.odoo_addons_path or _os.getcwd()
+    base        = ec.get("odoo_addons_path") or cfg.odoo_addons_path or _os.getcwd()
     dest        = _os.path.join(base, folder_name)
-    r = _run_git(["clone", remote, dest], cwd=base)
+    r = _run_git(["clone", remote, dest], cwd=base, extra_cfg=ec)
     if r["success"]:
         return {"success": True, "cloned_to": dest, "stdout": r["stdout"]}
     return {"error": r.get("stderr") or r.get("stdout"), "returncode": r["returncode"]}
 
 
-def _git_status(args):
-    path = _git_resolve_path(args.get("path") or "")
-    r = _run_git(["status"], cwd=path)
+def _git_status(args, extra_cfg=None):
+    ec   = extra_cfg or {}
+    path = _git_resolve_path(args.get("path") or "", ec)
+    r    = _run_git(["status"], cwd=path, extra_cfg=ec)
     return {"path": path, "status": r.get("stdout"), "success": r["success"],
             "error": r.get("stderr") if not r["success"] else None}
 
 
-def _git_diff(args):
-    path   = _git_resolve_path(args.get("path") or "")
+def _git_diff(args, extra_cfg=None):
+    ec     = extra_cfg or {}
+    path   = _git_resolve_path(args.get("path") or "", ec)
     staged = args.get("staged", False)
     cmd    = ["diff", "--cached"] if staged else ["diff"]
-    r = _run_git(cmd, cwd=path)
+    r = _run_git(cmd, cwd=path, extra_cfg=ec)
     return {"path": path, "diff": r.get("stdout") or "(no changes)",
             "success": r["success"]}
 
 
-def _git_log(args):
-    path  = _git_resolve_path(args.get("path") or "")
+def _git_log(args, extra_cfg=None):
+    ec    = extra_cfg or {}
+    path  = _git_resolve_path(args.get("path") or "", ec)
     limit = int(args.get("limit") or 10)
     r = _run_git(["log", f"--max-count={limit}",
-                  "--pretty=format:%h  %ad  %an  %s", "--date=short"], cwd=path)
+                  "--pretty=format:%h  %ad  %an  %s", "--date=short"],
+                 cwd=path, extra_cfg=ec)
     commits = [line for line in r.get("stdout", "").splitlines() if line.strip()]
     return {"path": path, "commits": commits, "count": len(commits)}
 
 
-def _git_get_remote_url(path: str) -> str:
+def _git_get_remote_url(path: str, extra_cfg=None) -> str:
     """Get the current origin remote URL."""
-    r = _run_git(["remote", "get-url", "origin"], cwd=path)
+    r = _run_git(["remote", "get-url", "origin"], cwd=path, extra_cfg=extra_cfg)
     return r.get("stdout", "").strip()
 
 
-def _git_pull(args):
-    path   = _git_resolve_path(args.get("path") or "")
+def _git_pull(args, extra_cfg=None):
+    ec     = extra_cfg or {}
+    path   = _git_resolve_path(args.get("path") or "", ec)
     branch = args.get("branch") or ""
-    remote = _inject_token(_git_get_remote_url(path))
+    remote = _inject_token(_git_get_remote_url(path, ec), ec)
     cmd    = ["pull", remote, branch] if branch else ["pull", remote]
-    r = _run_git(cmd, cwd=path)
+    r = _run_git(cmd, cwd=path, extra_cfg=ec)
     return {"success": r["success"], "path": path,
             "output": r.get("stdout") or r.get("stderr")}
 
 
-def _git_commit(args):
-    path    = _git_resolve_path(args.get("path") or "")
+def _git_commit(args, extra_cfg=None):
+    ec      = extra_cfg or {}
+    path    = _git_resolve_path(args.get("path") or "", ec)
     message = args["message"]
-    r1 = _run_git(["add", "-A"], cwd=path)
+    r1 = _run_git(["add", "-A"], cwd=path, extra_cfg=ec)
     if not r1["success"]:
         return {"error": f"git add failed: {r1.get('stderr')}"}
-    r2 = _run_git(["commit", "-m", message], cwd=path)
+    r2 = _run_git(["commit", "-m", message], cwd=path, extra_cfg=ec)
     if r2["success"]:
         return {"success": True, "path": path, "message": message,
                 "output": r2.get("stdout")}
@@ -1981,23 +2028,22 @@ def _git_commit(args):
     return {"error": r2.get("stderr") or r2.get("stdout")}
 
 
-def _git_push(args):
-    import subprocess as _sp2
-    path   = _git_resolve_path(args.get("path") or "")
+def _git_push(args, extra_cfg=None):
+    ec     = extra_cfg or {}
+    path   = _git_resolve_path(args.get("path") or "", ec)
     branch = args.get("branch") or ""
     force  = args.get("force", False)
-    remote = _inject_token(_git_get_remote_url(path))
+    remote = _inject_token(_git_get_remote_url(path, ec), ec)
 
-    # If a rebase is in progress, abort it first before pushing
-    rebase_dir = _os.path.join(path, ".git", "rebase-merge")
+    rebase_dir   = _os.path.join(path, ".git", "rebase-merge")
     rebase_apply = _os.path.join(path, ".git", "rebase-apply")
     if _os.path.exists(rebase_dir) or _os.path.exists(rebase_apply):
-        _run_git(["rebase", "--abort"], cwd=path)
+        _run_git(["rebase", "--abort"], cwd=path, extra_cfg=ec)
 
     push_cmd = ["push", remote, branch] if branch else ["push", remote]
     if force:
         push_cmd.insert(1, "--force-with-lease")
-    push_r = _run_git(push_cmd, cwd=path)
+    push_r = _run_git(push_cmd, cwd=path, extra_cfg=ec)
 
     if not push_r["success"]:
         stderr = push_r.get("stderr", "")
@@ -2017,18 +2063,20 @@ def _git_push(args):
     }
 
 
-def _git_create_branch(args):
-    path   = _git_resolve_path(args.get("path") or "")
+def _git_create_branch(args, extra_cfg=None):
+    ec     = extra_cfg or {}
+    path   = _git_resolve_path(args.get("path") or "", ec)
     branch = args["branch"]
-    r = _run_git(["checkout", "-b", branch], cwd=path)
+    r = _run_git(["checkout", "-b", branch], cwd=path, extra_cfg=ec)
     return {"success": r["success"], "branch": branch, "path": path,
             "output": r.get("stdout") or r.get("stderr")}
 
 
-def _git_checkout(args):
-    path   = _git_resolve_path(args.get("path") or "")
+def _git_checkout(args, extra_cfg=None):
+    ec     = extra_cfg or {}
+    path   = _git_resolve_path(args.get("path") or "", ec)
     branch = args["branch"]
-    r = _run_git(["checkout", branch], cwd=path)
+    r = _run_git(["checkout", branch], cwd=path, extra_cfg=ec)
     return {"success": r["success"], "branch": branch, "path": path,
             "output": r.get("stdout") or r.get("stderr")}
 

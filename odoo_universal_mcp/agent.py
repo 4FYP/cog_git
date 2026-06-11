@@ -61,7 +61,8 @@ class DeepSeekAgent:
     def __init__(self, api_key: str, api_base: str, model: str,
                  temperature: float, max_tokens: int, max_iterations: int,
                  client, allow_mutations: bool, blocked_models: list,
-                 system_prompt: str, use_tools: bool = True, schema_db: str = ""):
+                 system_prompt: str, use_tools: bool = True, schema_db: str = "",
+                 extra_cfg: dict = None):
         self.api_key        = api_key
         self.api_base       = api_base.rstrip("/")
         self.model          = model
@@ -74,6 +75,7 @@ class DeepSeekAgent:
         self.system_prompt  = system_prompt
         self.use_tools      = use_tools
         self.schema_db      = schema_db  # db name for schema RAG lookup
+        self.extra_cfg      = extra_cfg or {}  # per-user config (addons_path, github_token, …)
 
     def chat(self, messages: list) -> dict:
         """
@@ -197,6 +199,7 @@ class DeepSeekAgent:
                     fn_name, fn_args, self.client,
                     allow_mutations=self.allow_mutations,
                     blocked_models=self.blocked_models,
+                    extra_cfg=self.extra_cfg,
                 )
 
                 tool_log.append({

@@ -14,10 +14,6 @@ import os
 import re
 import urllib.request
 from pathlib import Path
-import pysqlite3
-import sys
-
-sys.modules["sqlite3"] = pysqlite3
 
 _log = logging.getLogger(__name__)
 
@@ -70,7 +66,10 @@ def _get_store():
 
 class _RAGStore:
     def __init__(self):
-        
+        import pysqlite3
+        import sys
+
+        sys.modules["sqlite3"] = pysqlite3
         import chromadb
         os.makedirs(_DB_PATH, exist_ok=True)
         self._client = chromadb.PersistentClient(path=_DB_PATH)

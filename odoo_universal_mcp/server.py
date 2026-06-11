@@ -227,7 +227,7 @@ def _apply_project_to_session(project: dict | None):
     if project.get("odoo_db"):
         session["setup_db"] = project["odoo_db"]
     if project.get("odoo_addons_path"):
-        cfg.odoo_addons_path = project["odoo_addons_path"]
+        session["odoo_addons_path"] = project["odoo_addons_path"]
     if changed:
         session.modified = True
 
@@ -303,6 +303,44 @@ def _active_system_prompt() -> str:
     return base
 
 
+def _build_extra_cfg() -> dict:
+    """Build a per-user config dict from the active Flask session + project.
+
+    Values here override the global ``cfg`` singleton inside tool functions so
+    that concurrent users each operate on their own Odoo instance, addons path,
+    and git credentials rather than sharing a single global state.
+    """
+    username = session.get("username", "")
+    project  = get_active_project(username) if username else None
+
+    odoo_url = (
+        (project or {}).get("odoo_url")
+        or session.get("odoo_url")
+        or cfg.odoo_url
+        or ""
+    ).rstrip("/")
+
+    return {
+        "odoo_addons_path": (
+            (project or {}).get("odoo_addons_path")
+            or session.get("odoo_addons_path")
+            or cfg.odoo_addons_path
+            or ""
+        ),
+        "odoo_browser_url": (
+            (project or {}).get("odoo_public_url")
+            or odoo_url
+        ),
+        "odoo_bin":    cfg.odoo_bin,
+        "odoo_python": cfg.odoo_python,
+        "github_token":    (project or {}).get("github_token")    or cfg.github_token    or "",
+        "github_repo":     (project or {}).get("github_repo")     or cfg.github_repo     or "",
+        "github_branch":   (project or {}).get("github_branch")   or cfg.github_branch   or "main",
+        "git_user_name":   cfg.git_user_name  or "",
+        "git_user_email":  cfg.git_user_email or "",
+    }
+
+
 def make_agent() -> DeepSeekAgent:
     active_db = session.get("odoo_db") or cfg.odoo_db
     return DeepSeekAgent(
@@ -317,6 +355,7 @@ def make_agent() -> DeepSeekAgent:
         blocked_models=cfg.blocked_models,
         system_prompt=_active_system_prompt(),
         schema_db=active_db,
+        extra_cfg=_build_extra_cfg(),
     )
 
 
@@ -335,6 +374,7 @@ def make_direct_agent() -> DeepSeekAgent:
         system_prompt="",
         use_tools=False,
         schema_db="",
+        extra_cfg=_build_extra_cfg(),
     )
 
 
@@ -358,6 +398,7 @@ def route_agent(message: str, client) -> tuple:
         system_prompt=_active_system_prompt(),
         use_tools=profile['use_tools'],
         schema_db=session.get("odoo_db") or cfg.odoo_db,
+        extra_cfg=_build_extra_cfg(),
     )
     return agent, task_type, profile['label']
 
@@ -2922,8 +2963,7 @@ def chat_session():
             user_content = (
                 f"{message}\n\n"
                 f"[Bill image scan failed: {bill_extracted['error']}]\n"
-                "Tell the user: install tesseract (sudo apt install tesseract-ocr) "
-                "and pip install pillow pytesseract, or use a clearer bill photo."
+                "Tell the user: install PaddleOCR — run: pip install paddlepaddle paddleocr, or use a clearer bill photo."
             )
         elif not bill_create:
             # Read-only: return formatted data — never call create_vendor_bill
@@ -3596,6 +3636,7 @@ def _mcp_tools_call(params):
         name, args, get_odoo(),
         allow_mutations=cfg.allow_mutations,
         blocked_models=cfg.blocked_models,
+        extra_cfg=_build_extra_cfg(),
     )
 
     if "error" in result:
@@ -3654,7 +3695,7 @@ def main():
         from .bill_image import ocr_available
         ocr_ok, ocr_msg = ocr_available()
         if ocr_ok:
-            _log.info("  Bill OCR → ready (tesseract + DeepSeek)")
+            _log.info("  Bill OCR → ready (PaddleOCR + DeepSeek)")
         else:
             _log.warning("  Bill OCR → not ready: %s", ocr_msg)
     except Exception as _ocr_e:
