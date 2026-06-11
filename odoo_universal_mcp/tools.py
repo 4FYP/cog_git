@@ -790,12 +790,21 @@ def _count_invoices(args, client):
 def _search_invoices(args, client):
     domain = _invoice_domain_from_args(args)
     fields = args.get("fields") or ["name", "invoice_date", "partner_id",
-                                     "amount_total", "currency_id",
-                                     "payment_state", "state", "move_type"]
+                                     "amount_total", "amount_residual",
+                                     "currency_id", "payment_state",
+                                     "state", "move_type"]
     limit  = int(args.get("limit") or 20)
     offset = int(args.get("offset") or 0)
-    return client.search_read("account.move", domain, fields, limit, offset,
-                               "invoice_date desc")
+    rows   = client.search_read("account.move", domain, fields, limit, offset,
+                                "invoice_date desc")
+    for r in rows:
+        # currency_id is a many2one: [id, "AED"] → extract name so AI uses correct symbol
+        cid = r.get("currency_id")
+        if isinstance(cid, (list, tuple)) and len(cid) >= 2:
+            r["currency"] = cid[1]
+        elif isinstance(cid, str):
+            r["currency"] = cid
+    return rows
 
 
 # ── Domain shortcut implementations ──────────────────────────────────────────
