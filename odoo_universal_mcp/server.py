@@ -53,7 +53,8 @@ from .projects import (get_projects, get_active_project, save_project,
                        delete_project as _delete_project)
 from .auth import (login_required, api_auth_required, require_role,
                    verify_user, ensure_default_admin, get_all_users,
-                   add_user, remove_user, change_password, set_active)
+                   add_user, remove_user, change_password, set_active,
+                   _load as _load_users)
 
 # ── logging ───────────────────────────────────────────────────────────────────
 # Allow enabling DEBUG via environment variable ODOO_MCP_DEBUG=1/true/yes
@@ -1400,7 +1401,10 @@ def chat_ui():
     is_admin      = session.get("role") == "admin"
     if is_logged_in:
         _apply_project_to_session(get_active_project(username))
-    initials      = ("".join(p[0].upper() for p in username.split()[:2]) or username[:2].upper()) if username else "?"
+    # Prefer display_name (set for Google OAuth users) over raw username/email
+    _udata        = (_load_users().get(username) or {}) if username else {}
+    display_name  = _udata.get("display_name") or username
+    initials      = ("".join(p[0].upper() for p in display_name.split()[:2]) or display_name[:2].upper()) if display_name else "?"
     connected_db  = session.get("odoo_db") or cfg.odoo_db or ""
     active_proj   = get_active_project(username) if is_logged_in else None
     active_proj_name = (active_proj or {}).get("name", connected_db or "No Project")
@@ -1713,7 +1717,7 @@ def chat_ui():
       {_sidebar_auth_btn}
       <div class="sb-avatar">
         <div class="sb-av-circle">{initials}</div>
-        <div class="sb-av-name">{'<span style="color:#9ca3af;font-size:.72rem">Not connected</span>' if not is_logged_in else username}</div>
+        <div class="sb-av-name">{'<span style="color:#9ca3af;font-size:.72rem">Not connected</span>' if not is_logged_in else display_name}</div>
       </div>
     </div>
   </aside>
