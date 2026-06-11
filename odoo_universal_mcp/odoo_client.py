@@ -15,6 +15,38 @@ from functools import cached_property
 
 _log = logging.getLogger(__name__)
 
+_XMLRPC_TIMEOUT = 60  # seconds per XML-RPC call
+
+
+class _TimeoutTransport(xmlrpc.client.SafeTransport):
+    """HTTPS transport with a per-call socket timeout."""
+    def __init__(self, timeout: int = _XMLRPC_TIMEOUT, **kw):
+        super().__init__(**kw)
+        self._timeout = timeout
+
+    def make_connection(self, host):
+        conn = super().make_connection(host)
+        conn.timeout = self._timeout
+        return conn
+
+
+class _TimeoutTransportHTTP(xmlrpc.client.Transport):
+    """HTTP transport with a per-call socket timeout."""
+    def __init__(self, timeout: int = _XMLRPC_TIMEOUT, **kw):
+        super().__init__(**kw)
+        self._timeout = timeout
+
+    def make_connection(self, host):
+        conn = super().make_connection(host)
+        conn.timeout = self._timeout
+        return conn
+
+
+def _make_proxy(url: str, timeout: int = _XMLRPC_TIMEOUT) -> xmlrpc.client.ServerProxy:
+    transport = (_TimeoutTransport(timeout) if url.startswith("https://")
+                 else _TimeoutTransportHTTP(timeout))
+    return xmlrpc.client.ServerProxy(url, transport=transport, allow_none=True)
+
 
 class OdooClient:
     def __init__(self, url: str, db: str, username: str, password: str):
@@ -28,13 +60,11 @@ class OdooClient:
 
     @cached_property
     def _common(self):
-        return xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/common",
-                                         allow_none=True)
+        return _make_proxy(f"{self.url}/xmlrpc/2/common")
 
     @cached_property
     def _models(self):
-        return xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/object",
-                                         allow_none=True)
+        return _make_proxy(f"{self.url}/xmlrpc/2/object")
 
     # ── authentication ────────────────────────────────────────────────────────
 
