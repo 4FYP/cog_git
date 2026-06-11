@@ -3,6 +3,7 @@ Configuration — loaded from environment variables or a .env file.
 All settings have sensible defaults so the server starts without any config
 and you only override what you need.
 """
+from __future__ import annotations
 import os
 import json
 from pathlib import Path

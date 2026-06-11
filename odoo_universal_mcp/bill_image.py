@@ -11,6 +11,7 @@ Why PaddleOCR over Tesseract:
   - Better accuracy on real-world invoice photos
   - Handles rotated / skewed images automatically
 """
+from __future__ import annotations
 import base64
 import io
 import json

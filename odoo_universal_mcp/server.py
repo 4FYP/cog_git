@@ -27,6 +27,7 @@ Usage
 2. pip install -r requirements.txt
 3. python -m odoo_universal_mcp
 """
+from __future__ import annotations
 import csv
 import io
 import json

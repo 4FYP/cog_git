@@ -4,6 +4,7 @@ Tool definitions (JSON schema) + executor via XML-RPC.
 All tools use the OdooClient which talks to Odoo via /xmlrpc/2/object,
 meaning this works with ANY Odoo version 8–19+ with zero module installation.
 """
+from __future__ import annotations
 import csv
 import io
 import json

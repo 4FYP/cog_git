@@ -8,6 +8,7 @@ model/field definitions into the system prompt.
 
 Switching .env to a different DB → a fresh collection is built automatically.
 """
+from __future__ import annotations
 import hashlib
 import logging
 import os

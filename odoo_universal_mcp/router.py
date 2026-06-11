@@ -4,6 +4,7 @@ Task router — classifies user messages and picks the right agent profile.
 Each profile overrides model/tokens/iterations for that task type.
 All values fall back to .env defaults so you only override what you need.
 """
+from __future__ import annotations
 import os
 
 # Loaded after config.py has already seeded os.environ from .env
