@@ -1646,7 +1646,7 @@ def chat_ui():
 
     <div class="attach-bar">
       <label class="attach-label" for="fileInput">📎 Attach</label>
-      <input type="file" id="fileInput" accept=".csv,.xlsx,.xls,image/*" onchange="attachFile(this)">
+      <input type="file" id="fileInput" accept=".csv,.xlsx,.xls,image/*" onchange="attachFile(this)" onclick="this.value=null">
       <span id="fileBadge"></span>
     </div>
 
@@ -1705,9 +1705,14 @@ def chat_ui():
       const b64 = await toBase64(file);
       const res = await fetch('/file/parse', {{
         method: 'POST',
+        credentials: 'include',
         headers: {{'Content-Type': 'application/json'}},
         body: JSON.stringify({{file_b64: b64, file_name: file.name, file_mime: file.type}})
       }});
+      if (!res.ok && res.status === 401) {{
+        badge.innerHTML = '<span class="file-badge" style="background:#3d1a1a;color:#f85149">⚠️ Session expired — please refresh the page and log in again.</span>';
+        return;
+      }}
       const data = await res.json();
       if (data.error) {{
         badge.innerHTML = '<span class="file-badge" style="background:#3d1a1a;color:#f85149">⚠️ ' + data.error + '</span>';
