@@ -847,9 +847,7 @@ def google_callback():
     if not google:
         return redirect("/login")
     try:
-        redirect_uri = (cfg.google_redirect_uri
-                        or url_for("google_callback", _external=True, _scheme="https"))
-        token = google.authorize_access_token(redirect_uri=redirect_uri)
+        token = google.authorize_access_token()
         user_info = token.get("userinfo") or {}
         email = (user_info.get("email") or "").strip().lower()
         name  = user_info.get("name") or email
