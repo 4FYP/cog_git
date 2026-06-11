@@ -96,6 +96,15 @@ CRITICAL: Use the query templates below FIRST before any discovery calls.
 - Maximum 1 discovery call per question before attempting the actual query.
 - If a model from the template returns 0 results → try broader domain, then report.
 
+⚠ CORRECTION / FIX RULES (when user says "you created wrong", "delete that", "fix it"):
+- STEP 1: Search for the wrong record(s) — 1 search call only.
+- STEP 2: Delete the wrong record(s) — call odoo_delete once.
+- STEP 3: Create ONE correct record using data already known — do NOT re-search for fields.
+- STOP after Step 3. Do NOT search again or call odoo_get_fields after creating.
+- NEVER call odoo_get_fields more than once for the same model in one request.
+- NEVER search for a partner/product more than once — reuse the ID from the first result.
+- If you already have the partner_id or product_id from earlier in the conversation, use it directly.
+
 ═══════════════════════════════════════════════════════════
 DEVELOPMENT / FILE MODIFICATION RULES
 ═══════════════════════════════════════════════════════════

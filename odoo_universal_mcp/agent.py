@@ -225,8 +225,21 @@ class DeepSeekAgent:
                     "content":      tool_content,
                 })
 
+        # Summarise what was done so the user has useful context
+        done_tools = [t["tool"] for t in tool_log]
+        creates = sum(1 for t in done_tools if "create" in t)
+        deletes = sum(1 for t in done_tools if "delete" in t)
+        summary_parts = []
+        if deletes:  summary_parts.append(f"{deletes} record(s) deleted")
+        if creates:  summary_parts.append(f"{creates} record(s) created")
+        summary = (", ".join(summary_parts) + ".") if summary_parts else "No records were modified."
         return {
-            "content":         "Maximum iterations reached. Please refine your request.",
+            "content": (
+                f"I hit my tool-call limit while working on this request.\n\n"
+                f"**What was completed:** {summary}\n\n"
+                "Please send your message again or describe what still needs to be done "
+                "and I will finish it in the next reply."
+            ),
             "reasoning":       None,
             "tool_calls_made": tool_log,
             "iterations":      iterations,
