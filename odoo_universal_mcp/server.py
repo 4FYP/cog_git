@@ -1946,6 +1946,7 @@ def chat_ui():
       if (sendBtn) sendBtn.style.display = 'none';
       if (stopBtn) {{ stopBtn.style.display = 'flex'; stopBtn.disabled = false; }}
 
+      payload.display_message = userDisplay;
       const res  = await fetch('/chat/session', {{
         method:  'POST',
         headers: {{'Content-Type': 'application/json'}},
@@ -2961,14 +2962,15 @@ def chat_session():
         "history_length": 6
       }
     """
-    body       = request.get_json(silent=True) or {}
-    message    = (body.get("message") or "").strip()
-    session_id = body.get("session_id") or _new_session_id()
-    image_b64  = body.get("image_b64", "")
-    image_mime = body.get("image_mime", "image/jpeg")
-    file_id    = _extract_file_id(message, body)
-    has_file   = bool(file_id)
-    read_only  = has_file and _file_read_only(message, body)
+    body            = request.get_json(silent=True) or {}
+    message         = (body.get("message") or "").strip()
+    display_message = (body.get("display_message") or message.split("\n\n[")[0]).strip()
+    session_id      = body.get("session_id") or _new_session_id()
+    image_b64       = body.get("image_b64", "")
+    image_mime      = body.get("image_mime", "image/jpeg")
+    file_id         = _extract_file_id(message, body)
+    has_file        = bool(file_id)
+    read_only       = has_file and _file_read_only(message, body)
 
     if not message:
         return jsonify({"error": "message is required"}), 400
@@ -2992,7 +2994,7 @@ def chat_session():
         elif not bill_create:
             # Read-only: return formatted data — never call create_vendor_bill
             read_reply = format_bill_extracted(bill_extracted)
-            history.append({"role": "user", "content": message})
+            history.append({"role": "user", "content": message, "display": display_message})
             history.append({"role": "assistant", "content": read_reply})
             _save_session(session_id, history)
             return jsonify({
@@ -3052,7 +3054,7 @@ def chat_session():
         except Exception as _rag_err:
             _log.debug("RAG injection skipped: %s", _rag_err)
 
-    history.append({"role": "user", "content": user_content})
+    history.append({"role": "user", "content": user_content, "display": display_message})
 
     try:
         if has_file and not read_only:
@@ -3203,7 +3205,10 @@ def get_session_messages(session_id: str):
     for m in messages:
         if m.get("role") not in ("user", "assistant"):
             continue
-        content = _strip_rag_prefix(m.get("content", ""))
+        if m["role"] == "user" and m.get("display"):
+            content = m["display"]
+        else:
+            content = _strip_rag_prefix(m.get("content", ""))
         visible.append({"role": m["role"], "content": content})
     return jsonify({"session_id": session_id, "messages": visible, "found": bool(messages)})
 
