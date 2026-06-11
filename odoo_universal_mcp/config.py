@@ -493,6 +493,7 @@ class Config:
     # ── Google OAuth ──────────────────────────────────────────────────────────
     google_client_id:     str = os.getenv("GOOGLE_CLIENT_ID",     "")
     google_client_secret: str = os.getenv("GOOGLE_CLIENT_SECRET", "")
+    google_redirect_uri:  str = os.getenv("GOOGLE_REDIRECT_URI",  "")
 
     # ── System prompt (can be overridden via env) ─────────────────────────────
     system_prompt: str = os.getenv("SYSTEM_PROMPT", SYSTEM_PROMPT)

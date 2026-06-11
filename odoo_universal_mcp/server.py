@@ -834,7 +834,8 @@ def google_login():
     google = _get_google_oauth()
     if not google:
         return redirect("/login")
-    redirect_uri = url_for("google_callback", _external=True)
+    redirect_uri = (cfg.google_redirect_uri
+                    or url_for("google_callback", _external=True, _scheme="https"))
     return google.authorize_redirect(redirect_uri)
 
 
@@ -845,7 +846,9 @@ def google_callback():
     if not google:
         return redirect("/login")
     try:
-        token = google.authorize_access_token()
+        redirect_uri = (cfg.google_redirect_uri
+                        or url_for("google_callback", _external=True, _scheme="https"))
+        token = google.authorize_access_token(redirect_uri=redirect_uri)
         user_info = token.get("userinfo") or {}
         email = (user_info.get("email") or "").strip().lower()
         name  = user_info.get("name") or email
