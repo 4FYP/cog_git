@@ -661,16 +661,23 @@ def _create(args, client, blocked):
 
 
 def _write(args, client, blocked):
-    model = args["model"]
+    model  = args["model"]
     _check(model, client, blocked)
-    ids   = args["ids"]
+    ids    = args["ids"]
+    values = args["values"]
     # Verify records exist before writing
-    existing = client.search_read(model, [["id", "in", ids]], ["id"], limit=len(ids))
+    existing  = client.search_read(model, [["id", "in", ids]], ["id"], limit=len(ids))
     found_ids = [r["id"] for r in existing]
     missing   = [i for i in ids if i not in found_ids]
     if missing:
         return {"error": f"Record(s) not found: {model} IDs {missing}. Cannot update records that do not exist."}
-    client.write(model, ids, args["values"])
+    client.write(model, ids, values)
+    # Auto-apply inventory adjustment for stock.quant (Odoo 17/18 requirement)
+    if model == "stock.quant" and "inventory_quantity" in values:
+        try:
+            client.call_method("stock.quant", "action_apply_inventory", ids)
+        except Exception as _e:
+            _log.debug("action_apply_inventory fallback: %s", _e)
     return {"success": True, "updated_ids": ids, "count": len(ids)}
 
 
@@ -766,14 +773,21 @@ def _aggregate(args, client, blocked):
             "result": agg, "record_count": len(rows)}
 
 
+_LIST_MODELS_CACHE: dict = {}  # (url, db) → result
+
 def _list_models(args, client):
     fltr   = (args.get("filter") or "").lower()
     limit  = int(args.get("limit") or 50)
+    cache_key = (getattr(client, "url", ""), getattr(client, "db", ""), fltr, limit)
+    if cache_key in _LIST_MODELS_CACHE:
+        return _LIST_MODELS_CACHE[cache_key]
     domain = [["transient", "=", False]]
     if fltr:
         domain.append(["model", "ilike", fltr])
-    return client.search_read("ir.model", domain, ["model", "name"],
-                               limit=limit, order="model asc")
+    result = client.search_read("ir.model", domain, ["model", "name"],
+                                limit=limit, order="model asc")
+    _LIST_MODELS_CACHE[cache_key] = result
+    return result
 
 
 def _get_user(client):
