@@ -214,17 +214,22 @@ class DeepSeekAgent:
                            str(result)[:120], elapsed)
 
                 # ── Loop detection ────────────────────────────────────────────
+                # Search/discovery tools: stop after 2 repeats
+                # Mutation/read tools: stop after 3 repeats
+                _SEARCH_TOOLS = {"odoo_search", "odoo_get_fields", "odoo_list_models",
+                                 "search_products", "get_stock_levels"}
+                _threshold = 2 if fn_name in _SEARCH_TOOLS else 3
                 _repeat_counts[fn_name] = _repeat_counts.get(fn_name, 0) + 1
-                if _repeat_counts[fn_name] >= 3:
-                    # Same tool called 3+ times — AI is stuck, ask the user
+                if _repeat_counts[fn_name] >= _threshold:
+                    # AI is stuck in a loop — ask the user for clarification
                     return {
                         "content": (
-                            f"I'm having trouble completing this — I searched several times "
-                            f"but couldn't find what I needed.\n\n"
-                            f"Could you clarify:\n"
-                            f"- The **exact name** of the record/location/product you're referring to?\n"
-                            f"- Or open it in Odoo and tell me the ID?\n\n"
-                            f"That will help me complete your request right away."
+                            f"I'm having trouble completing this automatically.\n\n"
+                            f"Could you help me with one of these:\n"
+                            f"- **Product name** as it appears in Odoo (exact spelling)?\n"
+                            f"- **Warehouse / location name** where stock should be adjusted?\n"
+                            f"- Or the **quantity to reduce** if you already know it?\n\n"
+                            f"Once you confirm, I'll do it in one step."
                         ),
                         "reasoning":       None,
                         "tool_calls_made": tool_log,
