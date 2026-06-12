@@ -162,7 +162,8 @@ class DeepSeekAgent:
 
         tool_log        = []
         iterations      = 0
-        _repeat_counts: dict = {}   # tool_name → consecutive repeat count
+        _repeat_counts: dict = {}   # tool_name → call count
+        _MAX_TOOL_CALLS = 12        # hard cap on total tool calls per request
 
         while iterations < self.max_iterations:
             iterations += 1
@@ -213,23 +214,38 @@ class DeepSeekAgent:
                 _log.debug("Tool %s → %s  (%.3fs)", fn_name,
                            str(result)[:120], elapsed)
 
-                # ── Loop detection ────────────────────────────────────────────
-                # Search/discovery tools: stop after 2 repeats
-                # Mutation/read tools: stop after 3 repeats
+                # ── Total tool-call cap ───────────────────────────────────────
+                if len(tool_log) >= _MAX_TOOL_CALLS:
+                    return {
+                        "content": (
+                            "I'm having trouble completing this automatically — "
+                            "I made too many search attempts without finding what I needed.\n\n"
+                            "Could you help with:\n"
+                            "- **Exact product name** as it appears in Odoo?\n"
+                            "- **Warehouse / location name** where stock should change?\n"
+                            "- **Quantity** to add or remove?\n\n"
+                            "Once you confirm these, I'll complete it in one step."
+                        ),
+                        "reasoning":       None,
+                        "tool_calls_made": tool_log,
+                        "iterations":      iterations,
+                        "error":           "tool_call_limit",
+                    }
+
+                # ── Per-tool repeat detection ─────────────────────────────────
                 _SEARCH_TOOLS = {"odoo_search", "odoo_get_fields", "odoo_list_models",
                                  "search_products", "get_stock_levels"}
                 _threshold = 2 if fn_name in _SEARCH_TOOLS else 3
                 _repeat_counts[fn_name] = _repeat_counts.get(fn_name, 0) + 1
                 if _repeat_counts[fn_name] >= _threshold:
-                    # AI is stuck in a loop — ask the user for clarification
                     return {
                         "content": (
-                            f"I'm having trouble completing this automatically.\n\n"
-                            f"Could you help me with one of these:\n"
-                            f"- **Product name** as it appears in Odoo (exact spelling)?\n"
-                            f"- **Warehouse / location name** where stock should be adjusted?\n"
-                            f"- Or the **quantity to reduce** if you already know it?\n\n"
-                            f"Once you confirm, I'll do it in one step."
+                            "I'm having trouble completing this automatically.\n\n"
+                            "Could you help me with one of these:\n"
+                            "- **Product name** as it appears in Odoo (exact spelling)?\n"
+                            "- **Warehouse / location name** where stock should be adjusted?\n"
+                            "- Or the **quantity to reduce** if you already know it?\n\n"
+                            "Once you confirm, I'll do it in one step."
                         ),
                         "reasoning":       None,
                         "tool_calls_made": tool_log,
