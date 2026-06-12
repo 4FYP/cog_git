@@ -140,20 +140,24 @@ class _RAGStore:
         _log.info("Indexed %d chunks from '%s' (doc_id=%s)", len(chunks), filename, doc_id)
         return {"doc_id": doc_id, "filename": filename, "chunks": len(chunks)}
 
-    def search(self, query: str, n: int = 5) -> list:
+    def search(self, query: str, n: int = 5,
+               min_score: float = 0.30) -> list:
         total = self._col.count()
         if total == 0:
             return []
-        n   = min(n, total)
+        # Fetch more candidates, then re-rank and filter by score
+        fetch_n = min(max(n * 3, 10), total)
         res = self._col.query(
-            query_texts=[query], n_results=n,
+            query_texts=[query], n_results=fetch_n,
             include=["documents", "metadatas", "distances"],
         )
-        return [
+        # Build scored list
+        candidates = [
             {
                 "text":     doc,
                 "filename": m.get("filename", ""),
                 "doc_id":   m.get("doc_id", ""),
+                "chunk_index": m.get("chunk_index", 0),
                 "score":    round(1.0 - dist, 4),
             }
             for doc, m, dist in zip(
@@ -162,6 +166,16 @@ class _RAGStore:
                 res["distances"][0],
             )
         ]
+        # Keyword boost — reward chunks that contain query words
+        query_words = set(query.lower().split())
+        for c in candidates:
+            words_in_chunk = set(c["text"].lower().split())
+            overlap = len(query_words & words_in_chunk)
+            c["score"] = round(c["score"] + overlap * 0.02, 4)
+        # Filter by minimum relevance score, sort, take top-n
+        filtered = [c for c in candidates if c["score"] >= min_score]
+        filtered.sort(key=lambda x: x["score"], reverse=True)
+        return filtered[:n]
 
     def list_docs(self) -> list:
         if self._col.count() == 0:

@@ -214,6 +214,31 @@ class DeepSeekAgent:
                 _log.debug("Tool %s → %s  (%.3fs)", fn_name,
                            str(result)[:120], elapsed)
 
+                # ── Early ask: 6 search calls, no mutation yet ────────────────
+                _search_names = {"odoo_search", "odoo_get_fields", "odoo_list_models",
+                                 "search_products", "get_stock_levels", "search_partners",
+                                 "search_employees", "search_invoices", "search_tasks"}
+                _search_count = sum(1 for t in tool_log if t["tool"] in _search_names)
+                _mut_names    = {"odoo_adjust_stock", "odoo_create", "odoo_write",
+                                 "odoo_delete", "import_records"}
+                _mut_count    = sum(1 for t in tool_log if t["tool"] in _mut_names)
+                if _search_count >= 6 and _mut_count == 0:
+                    return {
+                        "content": (
+                            "I've done several searches but I'm not confident I have the right "
+                            "information to complete your request safely.\n\n"
+                            "To help me do this correctly, could you confirm:\n"
+                            "- **Exact name or reference** of the record (e.g. RM314, not just the product name)?\n"
+                            "- **Exact quantity or value** to change?\n"
+                            "- **Location / warehouse** if this is a stock operation?\n\n"
+                            "With these details I can complete it in one step."
+                        ),
+                        "reasoning":       None,
+                        "tool_calls_made": tool_log,
+                        "iterations":      iterations,
+                        "error":           "needs_clarification",
+                    }
+
                 # ── Total tool-call cap ───────────────────────────────────────
                 if len(tool_log) >= _MAX_TOOL_CALLS:
                     # Check if any mutations succeeded — if yes, get final answer from DeepSeek

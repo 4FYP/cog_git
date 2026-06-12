@@ -3132,16 +3132,22 @@ def chat_session():
     if not has_file and not has_image:
         try:
             from .rag import search as _rag_search
-            rag_hits = _rag_search(message, n_results=4).get("results", [])
+            rag_hits = _rag_search(message, n_results=6).get("results", [])
+            # Only inject chunks with relevance score >= 0.35
+            rag_hits = [h for h in rag_hits if h.get("score", 0) >= 0.35]
             if rag_hits:
-                ctx_blocks = "\n\n".join(
-                    f"[Source: {h['filename']}]\n{h['text']}" for h in rag_hits
+                ctx_blocks = "\n\n---\n\n".join(
+                    f"📄 Source: {h['filename']} (relevance: {h['score']})\n{h['text']}"
+                    for h in rag_hits
                 )
                 user_content = (
                     f"<knowledge_base>\n{ctx_blocks}\n</knowledge_base>\n\n"
-                    f"Use the knowledge above if relevant to answer:\n{user_content}"
+                    f"Use the knowledge above ONLY if directly relevant. "
+                    f"For Odoo operations, always use tools to get live data.\n\n"
+                    f"{user_content}"
                 )
-                _log.info("RAG: injected %d chunks for query '%s…'", len(rag_hits), message[:50])
+                _log.info("RAG: injected %d chunks (score>=0.35) for query '%s…'",
+                          len(rag_hits), message[:50])
         except Exception as _rag_err:
             _log.debug("RAG injection skipped: %s", _rag_err)
 
