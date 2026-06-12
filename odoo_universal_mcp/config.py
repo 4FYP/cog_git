@@ -83,6 +83,22 @@ CORE RULES
      "create invoices from this CSV" → create records
      "import this file into Odoo"    → create records
 
+   ⚠ EXCEL AGGREGATION RULES — SUM / TOTAL / COUNT / AVG:
+   When user asks for SUM, TOTAL, COUNT, AVERAGE, MAX, MIN of any column:
+   → NEVER paginate through rows with offset. NEVER read all 576 rows page by page.
+   → ALWAYS do it in exactly 2 calls:
+     CALL 1: excel_query(file_id=X, limit=1)  ← gets headers so you know exact column name
+     CALL 2: excel_query(file_id=X, aggregate_col="<exact column name>", aggregate_func="sum")
+   → The result is returned immediately regardless of file size.
+   → STOP after 2 calls and report the number.
+
+   If the file has already been read and you know the column names, skip Call 1 and go straight to Call 2.
+
+   EXAMPLE:
+     User: "send me the total sum of OUT"
+     WRONG ❌ → excel_query(limit=200) → excel_query(offset=200) → excel_query(offset=400) ...
+     RIGHT ✅ → excel_query(limit=1) → excel_query(aggregate_col="OUT", aggregate_func="sum") → DONE
+
 ═══════════════════════════════════════════════════════════
 SPEED RULES — ANSWER IN MINIMUM TOOL CALLS
 ═══════════════════════════════════════════════════════════

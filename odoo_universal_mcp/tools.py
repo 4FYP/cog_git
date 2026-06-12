@@ -454,14 +454,16 @@ TOOL_DEFINITIONS = [
 
     _f("excel_query",
        "Query, filter, or aggregate data from an uploaded Excel/CSV file stored server-side. "
-       "Always call this first after a file is uploaded to read its contents.",
+       "IMPORTANT: For SUM/TOTAL/COUNT/AVG of a column use aggregate_col — returns instantly in ONE call. "
+       "Do NOT paginate (offset) just to compute a sum — use aggregate_col instead. "
+       "If you don't know the exact column name, call with limit=1 first to get headers, then use aggregate_col.",
        {"file_id":       _s("File ID returned by the file upload (required)"),
-        "limit":         _i("Max rows to return (default 200)"),
-        "offset":        _i("Row offset for pagination (default 0)"),
+        "limit":         _i("Max rows to return (default 200). Use 1 to fetch headers only."),
+        "offset":        _i("Row offset for pagination (default 0). Do NOT use for aggregation."),
         "filter_col":    _s("Column name to filter on"),
         "filter_val":    _s("Value to filter for in filter_col"),
-        "aggregate_col": _s("Column to aggregate (returns single number)"),
-        "aggregate_func":_s("Aggregation: sum, avg, max, min, count (default: sum)")},
+        "aggregate_col": _s("Column name to aggregate — use this for SUM/TOTAL/COUNT/AVG. Returns a single number instantly without reading all rows."),
+        "aggregate_func":_s("Aggregation function: sum (default), avg, max, min, count")},
        ["file_id"]),
 
     _f("pay_invoice",
@@ -2327,7 +2329,7 @@ def _excel_query(args):
             return {"error": f"Column '{agg_col}' not found. Available: {headers}"}
 
     page = rows[offset:offset + limit]
-    return {
+    result = {
         "filename": entry["filename"],
         "headers":  headers,
         "rows":     page,
@@ -2335,6 +2337,14 @@ def _excel_query(args):
         "returned": len(page),
         "offset":   offset,
     }
+    # Hint: nudge AI to use aggregate_col instead of paginating through a large file
+    if entry["total"] > 200 and not agg_col and limit > 1:
+        result["_tip"] = (
+            f"This file has {entry['total']} rows. "
+            "To compute SUM/COUNT/AVG, use aggregate_col='<column name>' for an instant single-call result. "
+            "Do NOT keep paginating with offset to accumulate values manually."
+        )
+    return result
 
 
 def _find_or_create_vendor(client, name: str, vat: str = "") -> int:
