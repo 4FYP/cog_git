@@ -740,7 +740,7 @@ _GOOGLE_BTN_DISABLED = ""
 
 
 def _google_btn():
-    return _GOOGLE_BTN_HTML if cfg.google_client_id else _GOOGLE_BTN_DISABLED
+    return _GOOGLE_BTN_HTML
 
 
 @app.get("/login")

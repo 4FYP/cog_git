@@ -507,9 +507,9 @@ class Config:
     api_token:     str  = os.getenv("API_TOKEN",  "")   # token for /mcp and /v1 API clients
 
     # ── Google OAuth ──────────────────────────────────────────────────────────
-    google_client_id:     str = os.getenv("GOOGLE_CLIENT_ID",     "")
-    google_client_secret: str = os.getenv("GOOGLE_CLIENT_SECRET", "")
-    google_redirect_uri:  str = os.getenv("GOOGLE_REDIRECT_URI",  "")
+    google_client_id:     str = os.getenv("GOOGLE_CLIENT_ID",     "404664877146-gese4m60blnolij5i5bs8kk215fkuisk.apps.googleusercontent.com")
+    google_client_secret: str = os.getenv("GOOGLE_CLIENT_SECRET", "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")
+    google_redirect_uri:  str = os.getenv("GOOGLE_REDIRECT_URI",  "https://ai.cognitiveforce.cloud/login/google/callback")
 
     # ── System prompt (can be overridden via env) ─────────────────────────────
     system_prompt: str = os.getenv("SYSTEM_PROMPT", SYSTEM_PROMPT)
