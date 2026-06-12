@@ -216,15 +216,47 @@ class DeepSeekAgent:
 
                 # ── Total tool-call cap ───────────────────────────────────────
                 if len(tool_log) >= _MAX_TOOL_CALLS:
+                    # Check if any mutations succeeded — if yes, get final answer from DeepSeek
+                    _mutation_keywords = ("adjust", "create", "write", "delete", "unlink")
+                    _mutations_done = [
+                        t for t in tool_log
+                        if any(k in t["tool"] for k in _mutation_keywords)
+                        and isinstance(t.get("result"), dict)
+                        and t["result"].get("success")
+                    ]
+                    if _mutations_done:
+                        # Ask DeepSeek to give a clean final summary (no tools)
+                        try:
+                            _summary_messages = full_messages + [{
+                                "role": "user",
+                                "content": (
+                                    "The operations are done. "
+                                    "Give a short 2-3 line confirmation to the user "
+                                    "summarising exactly what was completed. "
+                                    "No extra questions. Plain language."
+                                )
+                            }]
+                            _final = self._call_api_no_tools(_summary_messages)
+                            _final_text = (_final["choices"][0]["message"].get("content") or "").strip()
+                            if _final_text:
+                                return {
+                                    "content":         _final_text,
+                                    "reasoning":       None,
+                                    "tool_calls_made": tool_log,
+                                    "iterations":      iterations,
+                                    "error":           None,
+                                }
+                        except Exception as _fe:
+                            _log.debug("Final summary call failed: %s", _fe)
+                    # No mutations — ask user for clarification
                     return {
                         "content": (
-                            "I'm having trouble completing this automatically — "
-                            "I made too many search attempts without finding what I needed.\n\n"
+                            "I'm having trouble completing this automatically.\n\n"
                             "Could you help with:\n"
                             "- **Exact product name** as it appears in Odoo?\n"
                             "- **Warehouse / location name** where stock should change?\n"
                             "- **Quantity** to add or remove?\n\n"
-                            "Once you confirm these, I'll complete it in one step."
+                            "Once you confirm, I'll complete it in one step."
                         ),
                         "reasoning":       None,
                         "tool_calls_made": tool_log,
@@ -266,20 +298,44 @@ class DeepSeekAgent:
                     "content":      tool_content,
                 })
 
-        # Summarise what was done so the user has useful context
-        done_tools = [t["tool"] for t in tool_log]
-        creates = sum(1 for t in done_tools if "create" in t)
-        deletes = sum(1 for t in done_tools if "delete" in t)
-        summary_parts = []
-        if deletes:  summary_parts.append(f"{deletes} record(s) deleted")
-        if creates:  summary_parts.append(f"{creates} record(s) created")
-        summary = (", ".join(summary_parts) + ".") if summary_parts else "No records were modified."
+        # Max iterations reached — try to get a clean final answer if work was done
+        _mutation_keywords = ("adjust", "create", "write", "delete", "unlink")
+        _mutations_done = [
+            t for t in tool_log
+            if any(k in t["tool"] for k in _mutation_keywords)
+            and isinstance(t.get("result"), dict)
+            and t["result"].get("success")
+        ]
+        if _mutations_done:
+            try:
+                _summary_messages = full_messages + [{
+                    "role": "user",
+                    "content": (
+                        "The operations are done. "
+                        "Give a short 2-3 line confirmation to the user "
+                        "summarising exactly what was completed. "
+                        "No extra questions. Plain language."
+                    )
+                }]
+                _final = self._call_api_no_tools(_summary_messages)
+                _final_text = (_final["choices"][0]["message"].get("content") or "").strip()
+                if _final_text:
+                    return {
+                        "content":         _final_text,
+                        "reasoning":       None,
+                        "tool_calls_made": tool_log,
+                        "iterations":      iterations,
+                        "error":           None,
+                    }
+            except Exception as _fe:
+                _log.debug("Final summary call failed: %s", _fe)
         return {
             "content": (
-                f"I hit my tool-call limit while working on this request.\n\n"
-                f"**What was completed:** {summary}\n\n"
-                "Please send your message again or describe what still needs to be done "
-                "and I will finish it in the next reply."
+                "I wasn't able to complete your request fully.\n\n"
+                "Please try again with more details:\n"
+                "- Exact record name or ID\n"
+                "- Specific quantity or value\n"
+                "- Location or warehouse name"
             ),
             "reasoning":       None,
             "tool_calls_made": tool_log,
@@ -360,6 +416,24 @@ class DeepSeekAgent:
             raise RuntimeError(
                 f"DeepSeek API error {resp.status_code}: {resp.text[:300]}"
             )
+        return resp.json()
+
+    def _call_api_no_tools(self, messages: list) -> dict:
+        """Single API call without tool definitions — for final summary responses."""
+        url = f"{self.api_base}/chat/completions"
+        resp = _get_session().post(
+            url,
+            headers={"Authorization": f"Bearer {self.api_key}",
+                     "Content-Type": "application/json"},
+            json={
+                "model":       self.model,
+                "messages":    messages,
+                "temperature": self.temperature,
+                "max_tokens":  512,
+            },
+            timeout=(45, 120),
+        )
+        resp.raise_for_status()
         return resp.json()
 
     def test_connection(self) -> dict:
