@@ -951,9 +951,15 @@ def _search_products(args, client):
     if args.get("product_type"):
         domain.append(["type", "=", args["product_type"]])
     fields = ["name", "default_code", "categ_id", "type",
-              "list_price", "standard_price", "uom_id"]
+              "list_price", "standard_price", "uom_id", "product_variant_ids"]
     limit  = int(args.get("limit") or 20)
-    return client.search_read("product.template", domain, fields, limit)
+    rows = client.search_read("product.template", domain, fields, limit)
+    # Attach product_variant_id (product.product) for each row so callers
+    # (e.g. odoo_adjust_stock) can use the correct ID for stock operations.
+    for r in rows:
+        variants = r.get("product_variant_ids") or []
+        r["product_product_id"] = variants[0] if variants else None
+    return rows
 
 
 def _stock_levels(args, client):
@@ -971,6 +977,19 @@ def _adjust_stock(args, client):
     """Adjust on-hand qty for Odoo 17/18 via inventory_quantity + action_apply_inventory."""
     product_id  = int(args["product_id"])
     location_id = args.get("location_id")
+
+    # Resolve product.product ID — search_products returns product.template IDs,
+    # but stock.quant uses product.product IDs. Convert if needed.
+    pp = client.search_read("product.product", [["id", "=", product_id]], ["id"], 1)
+    if not pp:
+        # Probably a product.template ID — get the first variant
+        variants = client.search_read(
+            "product.product", [["product_tmpl_id", "=", product_id]], ["id"], 1
+        )
+        if variants:
+            product_id = variants[0]["id"]
+        else:
+            return {"error": f"Could not find product.product for ID {product_id}."}
 
     # Resolve location by name or ID
     if not location_id:
