@@ -160,8 +160,9 @@ class DeepSeekAgent:
             full_messages.append({"role": "system", "content": system_content})
         full_messages.extend(messages)
 
-        tool_log   = []
-        iterations = 0
+        tool_log        = []
+        iterations      = 0
+        _repeat_counts: dict = {}   # tool_name → consecutive repeat count
 
         while iterations < self.max_iterations:
             iterations += 1
@@ -211,6 +212,25 @@ class DeepSeekAgent:
                 })
                 _log.debug("Tool %s → %s  (%.3fs)", fn_name,
                            str(result)[:120], elapsed)
+
+                # ── Loop detection ────────────────────────────────────────────
+                _repeat_counts[fn_name] = _repeat_counts.get(fn_name, 0) + 1
+                if _repeat_counts[fn_name] >= 3:
+                    # Same tool called 3+ times — AI is stuck, ask the user
+                    return {
+                        "content": (
+                            f"I'm having trouble completing this — I searched several times "
+                            f"but couldn't find what I needed.\n\n"
+                            f"Could you clarify:\n"
+                            f"- The **exact name** of the record/location/product you're referring to?\n"
+                            f"- Or open it in Odoo and tell me the ID?\n\n"
+                            f"That will help me complete your request right away."
+                        ),
+                        "reasoning":       None,
+                        "tool_calls_made": tool_log,
+                        "iterations":      iterations,
+                        "error":           "loop_detected",
+                    }
 
                 tool_content = json.dumps(result, default=str)
                 if len(tool_content) > _MAX_TOOL_RESULT_CHARS:

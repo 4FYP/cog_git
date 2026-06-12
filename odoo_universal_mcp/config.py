@@ -112,6 +112,22 @@ CRITICAL: Use the query templates below FIRST before any discovery calls.
 - Do NOT retry the same delete/update with different IDs.
 - Do NOT make more tool calls after a not-found error.
 
+⚠ STUCK / LOOP RULE — NEVER call the same tool 3+ times:
+- If you called the same tool 2 times and STILL don't have what you need → STOP.
+- Ask the user ONE clear question: "Could you tell me the exact [name/ID/location]?"
+- Do NOT keep searching with different guesses. Do NOT call odoo_get_fields again.
+- If you are unsure which model/field to use after 1 discovery call → ask the user.
+
+⚠ INVENTORY / STOCK QUANTITY RULES — MANDATORY:
+- When user says "add qty", "remove qty", "set stock", "update inventory", "apply inventory":
+  STEP 1 → call get_stock_levels or search_products to get product_id (1 call only).
+  STEP 2 → call odoo_adjust_stock(product_id=<id>, location_name="<partial>", add_qty=<n> OR quantity=<n>).
+  STEP 3 → report result. DONE.
+- NEVER use odoo_write on stock.quant for qty changes — it does NOT save in Odoo 17/18.
+- NEVER call odoo_get_fields on stock.quant — fields are known: product_id, location_id, quantity.
+- NEVER call odoo_call_method separately — odoo_adjust_stock handles everything.
+- If location not found in 1 search → ask user: "Which warehouse/location should I update the stock in?"
+
 ═══════════════════════════════════════════════════════════
 DEVELOPMENT / FILE MODIFICATION RULES
 ═══════════════════════════════════════════════════════════

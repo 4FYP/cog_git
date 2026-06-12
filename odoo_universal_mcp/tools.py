@@ -221,11 +221,13 @@ TOOL_DEFINITIONS = [
     _f("odoo_adjust_stock",
        "Adjust on-hand stock quantity for a product in Odoo 17/18. "
        "ALWAYS use this tool (not odoo_write) when the user asks to add, remove, or set stock/inventory quantity. "
-       "This correctly sets inventory_quantity AND calls action_apply_inventory so the change is saved in Odoo.",
-       {"product_id":   _i("ID of the product.product record"),
-        "location_id":  _i("ID of the internal stock location (optional — defaults to WH/Stock)"),
-        "quantity":     _n("The NEW total on-hand quantity to set (not the delta)"),
-        "add_qty":      _n("Delta to ADD to current quantity (use instead of quantity when user says 'add N units'). Mutually exclusive with quantity.")},
+       "This correctly sets inventory_quantity AND calls action_apply_inventory so the change is saved in Odoo. "
+       "Pass location_name as a partial string — the tool will find the right location automatically.",
+       {"product_id":    _i("ID of the product.product record"),
+        "location_id":   _i("ID of the internal stock location (optional)"),
+        "location_name": _s("Partial name of the stock location e.g. 'Stock', 'WH', 'Batarji' — tool will find it automatically"),
+        "quantity":      _n("The NEW total on-hand quantity to set (not the delta)"),
+        "add_qty":       _n("Delta to ADD to current quantity (use instead of quantity when user says 'add N units'). Mutually exclusive with quantity.")},
        ["product_id"]),
 
     # ── HR helpers ────────────────────────────────────────────────────────────
@@ -956,21 +958,18 @@ def _adjust_stock(args, client):
     product_id  = int(args["product_id"])
     location_id = args.get("location_id")
 
-    # Resolve default location (WH/Stock) if not provided
+    # Resolve location by name or ID
     if not location_id:
-        locs = client.search_read(
-            "stock.location",
-            [["usage", "=", "internal"], ["name", "=", "Stock"]],
-            ["id", "complete_name"], 1
-        )
+        loc_name = args.get("location_name", "")
+        domain = [["usage", "=", "internal"]]
+        if loc_name:
+            domain.append(["complete_name", "ilike", loc_name])
+        locs = client.search_read("stock.location", domain, ["id", "complete_name"], 5)
         if not locs:
-            locs = client.search_read(
-                "stock.location",
-                [["usage", "=", "internal"]],
-                ["id", "complete_name"], 1
-            )
+            # fallback: any internal location
+            locs = client.search_read("stock.location", [["usage", "=", "internal"]], ["id", "complete_name"], 1)
         if not locs:
-            return {"error": "Could not find an internal stock location."}
+            return {"error": "Could not find an internal stock location. Please specify the exact location name."}
         location_id = locs[0]["id"]
     else:
         location_id = int(location_id)
