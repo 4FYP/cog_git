@@ -217,6 +217,17 @@ TOOL_DEFINITIONS = [
         "location_name":_s("Internal location name filter"),
         "limit":        _i("Max results")}),
 
+    # ── Inventory adjustment ──────────────────────────────────────────────────
+    _f("odoo_adjust_stock",
+       "Adjust on-hand stock quantity for a product in Odoo 17/18. "
+       "ALWAYS use this tool (not odoo_write) when the user asks to add, remove, or set stock/inventory quantity. "
+       "This correctly sets inventory_quantity AND calls action_apply_inventory so the change is saved in Odoo.",
+       {"product_id":   _i("ID of the product.product record"),
+        "location_id":  _i("ID of the internal stock location (optional — defaults to WH/Stock)"),
+        "quantity":     _n("The NEW total on-hand quantity to set (not the delta)"),
+        "add_qty":      _n("Delta to ADD to current quantity (use instead of quantity when user says 'add N units'). Mutually exclusive with quantity.")},
+       ["product_id"]),
+
     # ── HR helpers ────────────────────────────────────────────────────────────
     _f("search_employees",
        "Search employees.",
@@ -546,6 +557,7 @@ def _dispatch(name, args, client, allow_mutations, blocked, extra_cfg=None):
     if name == "search_purchase_orders": return _search_purchases(args, client)
     if name == "search_products":     return _search_products(args, client)
     if name == "get_stock_levels":    return _stock_levels(args, client)
+    if name == "odoo_adjust_stock":   _mut(allow_mutations); return _adjust_stock(args, client)
     if name == "search_employees":    return _search_employees(args, client)
     if name == "search_tasks":        return _search_tasks(args, client)
     if name == "export_to_csv":             return _export_csv(args, client, blocked)
@@ -937,6 +949,72 @@ def _stock_levels(args, client):
     fields = ["product_id", "location_id", "quantity", "reserved_quantity"]
     limit  = int(args.get("limit") or 50)
     return client.search_read("stock.quant", domain, fields, limit)
+
+
+def _adjust_stock(args, client):
+    """Adjust on-hand qty for Odoo 17/18 via inventory_quantity + action_apply_inventory."""
+    product_id  = int(args["product_id"])
+    location_id = args.get("location_id")
+
+    # Resolve default location (WH/Stock) if not provided
+    if not location_id:
+        locs = client.search_read(
+            "stock.location",
+            [["usage", "=", "internal"], ["name", "=", "Stock"]],
+            ["id", "complete_name"], 1
+        )
+        if not locs:
+            locs = client.search_read(
+                "stock.location",
+                [["usage", "=", "internal"]],
+                ["id", "complete_name"], 1
+            )
+        if not locs:
+            return {"error": "Could not find an internal stock location."}
+        location_id = locs[0]["id"]
+    else:
+        location_id = int(location_id)
+
+    # Find existing quant
+    quants = client.search_read(
+        "stock.quant",
+        [["product_id", "=", product_id], ["location_id", "=", location_id]],
+        ["id", "quantity"], 1
+    )
+
+    if quants:
+        quant_id      = quants[0]["id"]
+        current_qty   = quants[0]["quantity"]
+    else:
+        # Create quant if not exists
+        quant_id    = client.create("stock.quant", {"product_id": product_id, "location_id": location_id, "quantity": 0})
+        current_qty = 0.0
+
+    # Determine new quantity
+    if args.get("add_qty") is not None:
+        new_qty = current_qty + float(args["add_qty"])
+    elif args.get("quantity") is not None:
+        new_qty = float(args["quantity"])
+    else:
+        return {"error": "Provide either 'quantity' (new total) or 'add_qty' (delta to add)."}
+
+    # Set inventory_quantity and apply
+    client.write("stock.quant", [quant_id], {"inventory_quantity": new_qty})
+    try:
+        client.call_method("stock.quant", "action_apply_inventory", [quant_id])
+    except Exception as e:
+        # Odoo 16 fallback: inventory_quantity writes directly to quantity
+        _log.debug("action_apply_inventory not available, trying direct write: %s", e)
+        client.write("stock.quant", [quant_id], {"quantity": new_qty})
+
+    return {
+        "success":      True,
+        "quant_id":     quant_id,
+        "product_id":   product_id,
+        "location_id":  location_id,
+        "previous_qty": current_qty,
+        "new_qty":      new_qty,
+    }
 
 
 def _search_employees(args, client):
