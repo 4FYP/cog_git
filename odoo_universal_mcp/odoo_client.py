@@ -1,163 +1,129 @@
-"""
-Odoo XML-RPC client — works with every Odoo version from 8 through 19+.
-
-The Odoo XML-RPC external API has been stable since Odoo 8 and requires no
-add-on to be installed on the server side.
-
-Endpoints used:
-  /xmlrpc/2/common  → version info, authentication
-  /xmlrpc/2/object  → model method calls (execute_kw)
-"""
-from __future__ import annotations
-import logging
 import xmlrpc.client
-from functools import cached_property
-
-_log = logging.getLogger(__name__)
-
-_XMLRPC_TIMEOUT = 60  # seconds per XML-RPC call
 
 
-class _TimeoutTransport(xmlrpc.client.SafeTransport):
-    """HTTPS transport with a per-call socket timeout."""
-    def __init__(self, timeout: int = _XMLRPC_TIMEOUT, **kw):
-        super().__init__(**kw)
-        self._timeout = timeout
-
-    def make_connection(self, host):
-        conn = super().make_connection(host)
-        conn.timeout = self._timeout
-        return conn
-
-
-class _TimeoutTransportHTTP(xmlrpc.client.Transport):
-    """HTTP transport with a per-call socket timeout."""
-    def __init__(self, timeout: int = _XMLRPC_TIMEOUT, **kw):
-        super().__init__(**kw)
-        self._timeout = timeout
-
-    def make_connection(self, host):
-        conn = super().make_connection(host)
-        conn.timeout = self._timeout
-        return conn
-
-
-def _make_proxy(url: str, timeout: int = _XMLRPC_TIMEOUT) -> xmlrpc.client.ServerProxy:
-    transport = (_TimeoutTransport(timeout) if url.startswith("https://")
-                 else _TimeoutTransportHTTP(timeout))
-    return xmlrpc.client.ServerProxy(url, transport=transport, allow_none=True)
+def _clean_fault(fault: xmlrpc.client.Fault) -> str:
+    """Extract the last meaningful line from an Odoo Fault traceback."""
+    msg = str(fault)
+    # Last non-empty line usually has the real error (ValueError: ..., AccessError: ...)
+    lines = [l.strip() for l in msg.splitlines() if l.strip()]
+    for line in reversed(lines):
+        if any(line.startswith(p) for p in
+               ("ValueError", "AccessError", "UserError", "ValidationError",
+                "MissingError", "Warning", "except_orm")):
+            return line
+    # Fallback: last line
+    return lines[-1] if lines else msg
 
 
 class OdooClient:
     def __init__(self, url: str, db: str, username: str, password: str):
-        self.url      = url.rstrip("/")
-        self.db       = db
-        self.username = username
+        self.url = url.rstrip("/")
+        self.db = db
         self.password = password
-        self._uid: int | None = None
 
-    # ── lazy proxies ─────────────────────────────────────────────────────────
+        common = xmlrpc.client.ServerProxy(
+            f"{self.url}/xmlrpc/2/common", allow_none=True
+        )
+        info = common.version()
+        self.server_version = info.get("server_version", "unknown")
 
-    @cached_property
-    def _common(self):
-        return _make_proxy(f"{self.url}/xmlrpc/2/common")
+        self.uid = common.authenticate(db, username, password, {})
+        if not self.uid:
+            raise PermissionError("Invalid credentials or database name")
 
-    @cached_property
-    def _models(self):
-        return _make_proxy(f"{self.url}/xmlrpc/2/object")
-
-    # ── authentication ────────────────────────────────────────────────────────
-
-    def authenticate(self) -> int:
-        if self._uid is None:
-            uid = self._common.authenticate(self.db, self.username,
-                                             self.password, {})
-            if not uid:
-                raise ConnectionError(
-                    f"Odoo authentication failed for user '{self.username}' "
-                    f"on database '{self.db}'. Check credentials."
-                )
-            self._uid = uid
-            _log.info("Authenticated as uid=%s on %s/%s", uid, self.url, self.db)
-        return self._uid
-
-    def server_version(self) -> dict:
-        return self._common.version()
-
-    # ── core execute_kw wrapper ───────────────────────────────────────────────
-
-    def execute(self, model: str, method: str,
-                args: list = None, kwargs: dict = None) -> object:
-        uid = self.authenticate()
-        return self._models.execute_kw(
-            self.db, uid, self.password,
-            model, method,
-            args or [],
-            kwargs or {},
+        self.models = xmlrpc.client.ServerProxy(
+            f"{self.url}/xmlrpc/2/object", allow_none=True
         )
 
-    # ── convenience methods (mirrors the Odoo ORM API surface) ───────────────
+    def _exec(self, model: str, method: str, args=None, kw=None):
+        return self.models.execute_kw(
+            self.db, self.uid, self.password,
+            model, method,
+            args or [],
+            kw or {},
+        )
 
-    def search_read(self, model: str, domain: list = None,
-                    fields: list = None, limit: int = 20,
-                    offset: int = 0, order: str = "") -> list:
-        kw = {"limit": limit, "offset": offset}
+    # ── READ ─────────────────────────────────────────────────────────────────
+    def search_read(self, model: str, domain: list, fields: list,
+                    limit: int = 50, order: str = "") -> list:
+        kw = {"limit": min(int(limit), 5000)}
         if fields:
             kw["fields"] = fields
         if order:
             kw["order"] = order
-        return self.execute(model, "search_read", [domain or []], kw)
-
-    def search_count(self, model: str, domain: list = None) -> int:
-        return self.execute(model, "search_count", [domain or []])
-
-    def read(self, model: str, ids: list, fields: list = None) -> list:
-        kw = {}
-        if fields:
-            kw["fields"] = fields
-        return self.execute(model, "read", [ids], kw)
-
-    def create(self, model: str, values: dict) -> int:
-        return self.execute(model, "create", [values])
-
-    def write(self, model: str, ids: list, values: dict) -> bool:
-        return self.execute(model, "write", [ids, values])
-
-    def unlink(self, model: str, ids: list) -> bool:
-        return self.execute(model, "unlink", [ids])
-
-    def fields_get(self, model: str, attributes: list = None) -> dict:
-        kw = {}
-        if attributes:
-            kw["attributes"] = attributes
-        return self.execute(model, "fields_get", [], kw)
-
-    def call_method(self, model: str, method: str,
-                    ids: list = None, kwargs: dict = None) -> object:
-        if ids:
-            return self.execute(model, method, [ids], kwargs or {})
-        return self.execute(model, method, [], kwargs or {})
-
-    # ── model existence check ─────────────────────────────────────────────────
-
-    def model_exists(self, model: str) -> bool:
         try:
-            count = self.search_count("ir.model",
-                                       [["model", "=", model]])
-            return count > 0
-        except Exception:
-            return False
+            return self._exec(model, "search_read", [domain], kw)
+        except xmlrpc.client.Fault as f:
+            raise ValueError(_clean_fault(f)) from None
 
-    # ── current user info ─────────────────────────────────────────────────────
+    def count(self, model: str, domain: list) -> int:
+        try:
+            return self._exec(model, "search_count", [domain])
+        except xmlrpc.client.Fault as f:
+            raise ValueError(_clean_fault(f)) from None
 
-    def get_current_user(self) -> dict:
-        uid = self.authenticate()
-        rows = self.read("res.users", [uid],
-                         ["name", "login", "email", "lang", "tz",
-                          "company_id", "company_ids"])
-        if not rows:
-            return {"id": uid}
-        u = rows[0]
-        if isinstance(u.get("company_id"), (list, tuple)):
-            u["company_id"] = {"id": u["company_id"][0], "name": u["company_id"][1]}
-        return u
+    def fields_get(self, model: str) -> dict:
+        try:
+            raw = self._exec(model, "fields_get", [],
+                             {"attributes": ["string", "type", "required", "readonly"]})
+        except xmlrpc.client.Fault as f:
+            raise ValueError(_clean_fault(f)) from None
+        return {k: v for k, v in raw.items()
+                if v.get("type") not in ("binary", "many2many")}
+
+    def name_search(self, model: str, name: str, limit: int = 10) -> list:
+        try:
+            return self._exec(model, "name_search", [name], {"limit": limit})
+        except xmlrpc.client.Fault as f:
+            raise ValueError(_clean_fault(f)) from None
+
+    # ── CREATE ───────────────────────────────────────────────────────────────
+    def create(self, model: str, values: dict) -> int:
+        """Create one record, returns new record ID."""
+        try:
+            return self._exec(model, "create", [values])
+        except xmlrpc.client.Fault as f:
+            raise ValueError(_clean_fault(f)) from None
+
+    # ── WRITE ────────────────────────────────────────────────────────────────
+    def write(self, model: str, ids: list, values: dict) -> bool:
+        """Update records by IDs. Returns True on success."""
+        try:
+            result = self._exec(model, "write", [ids, values])
+            return result if result is not None else True
+        except xmlrpc.client.Fault as f:
+            if "cannot marshal None" in str(f):
+                return True
+            raise ValueError(_clean_fault(f)) from None
+
+    # ── DELETE ───────────────────────────────────────────────────────────────
+    def unlink(self, model: str, ids: list) -> bool:
+        """Delete records by IDs. Returns True on success."""
+        try:
+            return self._exec(model, "unlink", [ids])
+        except xmlrpc.client.Fault as f:
+            raise ValueError(_clean_fault(f)) from None
+
+    # ── ACTION / METHOD CALL ─────────────────────────────────────────────────
+    def call_method(self, model: str, method: str,
+                    ids: list, kwargs: dict = None) -> object:
+        """
+        Call any Odoo method on records.
+        Examples:
+          action_post          → confirm/post an invoice
+          button_confirm       → confirm sale/purchase order
+          action_confirm       → confirm sale order (alt)
+          action_validate      → validate delivery / payment
+          button_validate      → validate stock picking
+          action_apply_inventory → apply inventory adjustment
+          action_set_quantities_to_reservation → set done qty
+        """
+        try:
+            result = self._exec(model, method, [ids], kwargs or {})
+            # Some Odoo actions return None/False — normalise to True (success)
+            return result if result not in (None, False) else True
+        except xmlrpc.client.Fault as f:
+            fault_str = str(f)
+            if "cannot marshal None" in fault_str or "NoneType" in fault_str:
+                return True
+            raise ValueError(_clean_fault(f)) from None

@@ -7,3 +7,7 @@ venv/
 *.log
 sessions_data/
 chroma_db/
+chat_sessions.json
+projects.json
+downloads/
+*.csv

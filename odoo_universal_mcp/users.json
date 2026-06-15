@@ -1,8 +1,0 @@
-{
-  "admin": {
-    "password_hash": "scrypt:32768:8:1$JLjySte3z2KrvcUP$9cf181dc39c2149c2f95d5890e1c8fd34c85efecb672a261ccc8b7147ff18e6be5692a28140da4fa93f7652a55cb10dd89469f4a241ec7298072e424dffa56b8",
-    "role": "admin",
-    "created_at": "2026-05-18T07:14:28.584714",
-    "active": true
-  }
-}
