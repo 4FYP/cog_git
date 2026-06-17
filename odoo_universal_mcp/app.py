@@ -1,27 +1,81 @@
 #!/usr/bin/env python3.12
-import os, io, json, base64, uuid, csv
+import os, io, json, base64, uuid, csv, time, asyncio, logging, traceback
+from PIL import Image
+import pytesseract
+from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
 import httpx
 from pathlib import Path
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import StreamingResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from typing import Optional
 from dotenv import load_dotenv
+from psycopg2 import errors as pg_errors
 from odoo_client import OdooClient
+import db
 
 # Downloads folder (next to app.py)
 DOWNLOADS_DIR = Path(__file__).parent / "downloads"
 DOWNLOADS_DIR.mkdir(exist_ok=True)
+
+# ── Logging / error tracking ─────────────────────────────────────────────────
+LOGS_DIR = Path(__file__).parent / "logs"
+LOGS_DIR.mkdir(exist_ok=True)
+TOOL_LOG_FILE = LOGS_DIR / "tool_calls.jsonl"
+
+logger = logging.getLogger("cognitive_ai")
+logger.setLevel(logging.INFO)
+_handler = RotatingFileHandler(LOGS_DIR / "app.log", maxBytes=5_000_000, backupCount=3)
+_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+logger.addHandler(_handler)
+logger.addHandler(logging.StreamHandler())
+
+
+def log_tool_call(session_id: str, tool: str, args: dict, result=None, error: str = None, duration_ms: int = 0):
+    """Append one structured record per tool call so wrong-data issues can be traced."""
+    entry = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "session_id": session_id,
+        "tool": tool,
+        "args": args,
+        "result": None if error else result,
+        "error": error,
+        "duration_ms": duration_ms,
+    }
+    try:
+        with open(TOOL_LOG_FILE, "a") as f:
+            f.write(json.dumps(entry, default=str) + "\n")
+    except Exception:
+        pass
+    if error:
+        logger.error(f"[TOOL ERROR] session={session_id} tool={tool} args={args} error={error}")
+    else:
+        logger.info(f"[TOOL OK] session={session_id} tool={tool} duration={duration_ms}ms")
+
 
 load_dotenv()
 
 DEEPSEEK_API_KEY  = os.getenv("DEEPSEEK_API_KEY")
 DEEPSEEK_MODEL    = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
 DEEPSEEK_API_BASE = os.getenv("DEEPSEEK_API_BASE", "https://api.deepseek.com")
+MAX_ITERATIONS    = int(os.getenv("MAX_ITERATIONS", "25"))
+
+ODOO_URL = os.getenv("ODOO_URL", "")
+ODOO_DB  = os.getenv("ODOO_DB",  "")
 
 app = FastAPI()
 app.mount("/static", StaticFiles(directory="static"), name="static")
+
+
+@app.on_event("startup")
+def _init_database():
+    try:
+        db.init_db()
+        logger.info("[DB] PostgreSQL pool ready, schema verified")
+    except Exception as e:
+        logger.error(f"[DB] startup init failed: {e}")
 
 # session_id → {"client": OdooClient, "db": str, "username": str, "version": str}
 sessions: dict[str, dict] = {}
@@ -290,6 +344,15 @@ Purchase Order:
   project.task     — Tasks
   mrp.production   — Manufacturing orders
 
+═══ CUSTOM MODULES — IF A RECORD/MODEL CAN'T BE FOUND ═══
+Many clients have custom-built modules (e.g. their own "Purchase Requisition", approval
+flows, custom reports). If 1-2 searches on the obvious standard model(s) return 0 records,
+do NOT immediately tell the user "not found". Instead discover the real model first:
+  odoo_search ir.model [['model','ilike','KEYWORD']] ['model','name'] limit=20
+  (try the KEYWORD from the user's term, e.g. 'requisition', 'royalty', 'approval')
+Then odoo_fields <found_model> to see its fields, and odoo_search/odoo_count on it directly.
+Only report "not found" after trying this ir.model lookup.
+
 ═══ EXPORT / DOWNLOAD ═══
   When user asks to export, download, or get a file:
   1. Use odoo_export with model, domain, fields, and a descriptive filename (e.g. 'invoices_2024.csv')
@@ -310,8 +373,29 @@ TEXT_EXTS = {"txt","md","csv","json","xml","py","js","ts",
              "html","css","yaml","yml","ini","log","env","sql"}
 
 
+def ocr_image(b64_content: str) -> str:
+    """Extract text from an image via Tesseract — DeepSeek's chat API is text-only
+    and rejects image_url content outright (400 Bad Request), so images must be
+    converted to text before being sent."""
+    try:
+        img = Image.open(io.BytesIO(base64.b64decode(b64_content)))
+        text = pytesseract.image_to_string(img).strip()
+        return text or "[No text detected in image]"
+    except Exception as e:
+        return f"[OCR failed: {e}]"
+
+
 # ── Pydantic models ───────────────────────────────────────────────────────────
 class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+class SignupRequest(BaseModel):
+    email: str
+    password: str
+    name: Optional[str] = None
+
+class OdooConnectRequest(BaseModel):
     url: str
     db: str
     username: str
@@ -331,12 +415,23 @@ class ChatRequest(BaseModel):
     messages: list[Message]
     attachment: Optional[Attachment] = None
     session_id: Optional[str] = None
+    user_id: Optional[int] = None
+    chat_id: Optional[int] = None
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
 @app.get("/")
-async def index():
-    return FileResponse("index.html")
+async def root():
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse(url="/login")
+
+@app.get("/login")
+async def login_page():
+    return FileResponse("login.html")
+
+@app.get("/config")
+async def get_config():
+    return {"odoo_url": ODOO_URL, "odoo_db": ODOO_DB}
 
 @app.get("/chat")
 async def chat_root():
@@ -360,7 +455,60 @@ async def download_file(filename: str):
 
 
 @app.post("/login")
-async def login(req: LoginRequest):
+async def platform_login(req: LoginRequest):
+    # Postgres-backed accounts first (created via /signup)
+    db_user = None
+    try:
+        db_user = db.get_user_by_email(req.username.strip())
+    except Exception as e:
+        logger.error(f"[LOGIN] DB lookup failed: {e}")
+    if db_user and db.verify_password(req.password, db_user["password_hash"]):
+        token = str(uuid.uuid4())
+        return {
+            "token": token,
+            "user_id": db_user["id"],
+            "username": db_user["email"],
+            "name": db_user["name"] or db_user["email"],
+        }
+
+    # Legacy users.json accounts
+    users_file = Path(__file__).parent / "users.json"
+    try:
+        users = json.loads(users_file.read_text())
+    except Exception:
+        users = [{"username": "admin", "password": "admin123", "name": "Admin"}]
+    user = next((u for u in users if u["username"] == req.username and u["password"] == req.password), None)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+    token = str(uuid.uuid4())
+    return {"token": token, "username": user["username"], "name": user.get("name", user["username"])}
+
+
+@app.post("/signup")
+async def signup(req: SignupRequest):
+    email = req.email.strip().lower()
+    if not email or "@" not in email:
+        raise HTTPException(status_code=400, detail="Please enter a valid email.")
+    if len(req.password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+    try:
+        user = db.create_user(email, req.password, req.name)
+    except pg_errors.UniqueViolation:
+        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+    except Exception as e:
+        logger.error(f"[SIGNUP] failed: {e}")
+        raise HTTPException(status_code=500, detail="Signup failed. Please try again.")
+    token = str(uuid.uuid4())
+    return {
+        "token": token,
+        "user_id": user["id"],
+        "username": user["email"],
+        "name": user["name"] or user["email"],
+    }
+
+
+@app.post("/odoo/connect")
+async def odoo_connect(req: OdooConnectRequest):
     try:
         client = OdooClient(req.url, req.db, req.username, req.password)
         sid = str(uuid.uuid4())
@@ -374,16 +522,24 @@ async def login(req: LoginRequest):
         return {
             "session_id": sid,
             "db": req.db,
+            "url": req.url,
             "username": req.username,
             "server_version": client.server_version,
         }
     except PermissionError as e:
-        from fastapi import HTTPException
+        logger.error(f"[ODOO CONNECT ERROR] url={req.url} db={req.db} user={req.username} error={e}")
         raise HTTPException(status_code=401, detail=str(e))
     except Exception as e:
-        from fastapi import HTTPException
+        logger.error(f"[ODOO CONNECT ERROR] url={req.url} db={req.db} user={req.username} error={e}")
         raise HTTPException(status_code=400, detail=f"Connection failed: {e}")
 
+
+@app.get("/session/{session_id}")
+async def check_session(session_id: str):
+    if session_id in sessions:
+        s = sessions[session_id]
+        return {"valid": True, "db": s["db"], "url": s["url"], "username": s["username"]}
+    return {"valid": False}
 
 @app.post("/logout")
 async def logout(body: dict):
@@ -392,11 +548,37 @@ async def logout(body: dict):
     return {"ok": True}
 
 
+@app.get("/admin/logs")
+async def get_tool_logs(limit: int = 50, errors_only: bool = False):
+    """Recent tool-call traces — what the AI called, with what args, and what came back."""
+    if not TOOL_LOG_FILE.exists():
+        return {"logs": []}
+    lines = TOOL_LOG_FILE.read_text().strip().splitlines()
+    entries = []
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if errors_only and not entry.get("error"):
+            continue
+        entries.append(entry)
+        if len(entries) >= limit:
+            break
+    return {"logs": entries}
+
+
 @app.post("/upload")
-async def upload(file: UploadFile = File(...)):
+async def upload(file: UploadFile = File(...), user_id: Optional[str] = Form(None)):
     data = await file.read()
     filename = file.filename or "file"
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+
+    if user_id:
+        try:
+            db.create_file_upload(int(user_id), filename, file.content_type, data)
+        except Exception as e:
+            logger.error(f"[UPLOAD] DB persist failed: {e}")
 
     if ext in MIME_MAP:
         return {"type":"image","content":base64.b64encode(data).decode(),
@@ -503,8 +685,18 @@ def run_odoo_tool(name: str, args: dict, client: OdooClient):
 
     if name == "odoo_create":
         new_id = client.create(args["model"], args["values"])
-        return {"success": True, "id": new_id,
-                "message": f"Created {args['model']} with ID {new_id}"}
+        # Fetch actual display name/reference from Odoo after creation
+        try:
+            records = client.search_read(args["model"], [["id","=",new_id]], ["name","display_name"], 1)
+            ref = records[0].get("name") or records[0].get("display_name") if records else None
+        except Exception:
+            ref = None
+        return {
+            "success": True,
+            "id": new_id,
+            "reference": ref,
+            "message": f"Created {args['model']} — DB ID: {new_id}" + (f", Reference: {ref}" if ref else ""),
+        }
 
     if name == "odoo_write":
         ok = client.write(args["model"], args["ids"], args["values"])
@@ -561,9 +753,12 @@ def run_odoo_tool(name: str, args: dict, client: OdooClient):
     return {"error": f"Unknown tool: {name}"}
 
 
-@app.post("/chat")
+    @app.post("/chat")
 async def chat(req: ChatRequest):
     session = sessions.get(req.session_id or "")
+    # If session_id was provided but not found — session expired (server restarted)
+    if req.session_id and not session:
+        raise HTTPException(status_code=401, detail="session_expired")
     odoo: Optional[OdooClient] = session["client"] if session else None
     system = SYSTEM_WITH_ODOO if odoo else SYSTEM_PLAIN
 
@@ -574,10 +769,11 @@ async def chat(req: ChatRequest):
         if is_last and req.attachment:
             att = req.attachment
             if att.type == "image":
-                base.append({"role": "user", "content": [
-                    {"type": "text", "text": m.content or "Describe this."},
-                    {"type": "image_url", "image_url": {"url": f"data:{att.mime};base64,{att.content}"}},
-                ]})
+                ocr_text = await asyncio.to_thread(ocr_image, att.content)
+                full = f"[Image: {att.filename}]\n\nText extracted via OCR:\n{ocr_text}"
+                if m.content and m.content != f"[{att.filename}]":
+                    full += f"\n\n---\nUser instruction: {m.content}"
+                base.append({"role": "user", "content": full})
             else:
                 full = f"[File: {att.filename}]\n\n{att.content}"
                 if m.content:
@@ -586,11 +782,25 @@ async def chat(req: ChatRequest):
         else:
             base.append({"role": m.role, "content": m.content})
 
+    LEAK_MARKERS = ("<|DSML|", "tool_calls>", "invoke name=", "parameter name=")
+
+    
+    def looks_like_tool_leak(text: str) -> bool:
+        """DeepSeek occasionally emits its internal tool-call syntax as plain
+        content instead of a real function call (e.g. when no `tools` are
+        offered on a request but the conversation history still looks
+        mid-task). Catch that before it reaches the user as garbled text."""
+        return any(m in text for m in LEAK_MARKERS)
+
     async def event_stream():
+        reply_parts: list[str] = []
+        leak_retried = False
+
         def status(msg: str) -> str:
             return json.dumps({"t": "s", "m": msg}) + "\n"
 
         def chunk(text: str) -> str:
+            reply_parts.append(text)
             return json.dumps({"t": "c", "v": text}) + "\n"
 
         def error(msg: str) -> str:
@@ -604,13 +814,33 @@ async def chat(req: ChatRequest):
 
         tool_msgs = list(base)
 
+        async def finish():
+            """Persist the exchange to Postgres (if logged in) then signal stream end."""
+            if req.user_id:
+                full_reply = "".join(reply_parts)
+                try:
+                    chat_id = req.chat_id
+                    if not chat_id:
+                        title = (req.messages[-1].content if req.messages else "New Chat")[:60]
+                        chat_row = db.create_chat(req.user_id, title=title)
+                        chat_id = chat_row["id"]
+                        yield json.dumps({"t": "chat_id", "v": chat_id}) + "\n"
+                    last_user_msg = req.messages[-1].content if req.messages else ""
+                    db.add_message(chat_id, "user", last_user_msg)
+                    if full_reply.strip():
+                        db.add_message(chat_id, "assistant", full_reply)
+                except Exception as e:
+                    logger.error(f"[CHAT DB] persist failed: {e}")
+            yield json.dumps({"t": "e"}) + "\n"
+
         try:
-            # ── Tool-calling loop (max 10 iterations) ─────────────────────
+            # ── Tool-calling loop ───────────────────────────────────────────
             if odoo:
-                for iteration in range(10):
+                for iteration in range(MAX_ITERATIONS):
                     try:
                         result = await deepseek_tool_call(tool_msgs, ODOO_TOOLS)
                     except Exception as e:
+                        logger.error(f"[DEEPSEEK ERROR] session={req.session_id} error={e}")
                         yield error(f"DeepSeek call failed: {e}")
                         yield json.dumps({"t": "e"}) + "\n"
                         return
@@ -620,10 +850,33 @@ async def chat(req: ChatRequest):
                     # No more tool calls — yield content and finish
                     if choice["finish_reason"] != "tool_calls":
                         content = (choice["message"].get("content") or "").strip()
+                        if content and looks_like_tool_leak(content):
+                            logger.warning(
+                                f"[LEAK] session={req.session_id} model emitted raw "
+                                f"tool-call markup instead of content: {content[:300]!r}"
+                            )
+                            if not leak_retried:
+                                leak_retried = True
+                                tool_msgs.append(choice["message"])
+                                tool_msgs.append({
+                                    "role": "user",
+                                    "content": (
+                                        "Your last response contained malformed tool-call syntax "
+                                        "instead of either a real function call or a plain-language "
+                                        "answer. Do not emit any XML/tag-like syntax — either call a "
+                                        "tool properly, or reply to the user in plain natural language only."
+                                    ),
+                                })
+                                continue
+                            content = (
+                                "I ran into trouble completing that action. Could you try rephrasing "
+                                "the request, or asking me to do it in smaller steps?"
+                            )
                         if content:
                             for i in range(0, len(content), 40):
                                 yield chunk(content[i:i+40])
-                        yield json.dumps({"t": "e"}) + "\n"
+                        async for ev in finish():
+                            yield ev
                         return
 
                     # Process tool calls
@@ -681,8 +934,11 @@ async def chat(req: ChatRequest):
                         yield status(f"{icon} {verb} {model_name}…")
 
                         # ── Execute tool safely ────────────────────────────
+                        t0 = time.time()
                         try:
                             data = run_odoo_tool(fn, args, odoo)
+                            duration_ms = int((time.time() - t0) * 1000)
+                            log_tool_call(req.session_id, fn, args, result=data, duration_ms=duration_ms)
                             if isinstance(data, list):
                                 yield status(f"✅ {model_name}: {len(data)} record(s)")
                             elif isinstance(data, dict) and "id" in data:
@@ -692,8 +948,10 @@ async def chat(req: ChatRequest):
                             else:
                                 yield status(f"✅ {model_name} done")
                         except Exception as e:
+                            duration_ms = int((time.time() - t0) * 1000)
                             short_err = str(e)[:200]
                             data = {"error": str(e)}
+                            log_tool_call(req.session_id, fn, args, error=str(e), duration_ms=duration_ms)
                             yield status(f"⚠️ {model_name}: {short_err}")
 
                         tool_msgs.append({
@@ -703,6 +961,17 @@ async def chat(req: ChatRequest):
                         })
 
                 yield status("⚠️ Reached tool call limit — summarising…")
+                # This call below offers no `tools`, so the model can't actually call
+                # anything — but mid-task history makes it want to. Tell it explicitly
+                # to stop, or it tends to leak raw tool-call syntax as plain content.
+                tool_msgs.append({
+                    "role": "user",
+                    "content": (
+                        "You've reached the maximum number of tool calls for this turn. "
+                        "Do not attempt to call any more tools or emit tool-call syntax — "
+                        "summarize what you found or did so far in plain natural language."
+                    ),
+                })
 
             # ── Stream final response ──────────────────────────────────────
             url = f"{DEEPSEEK_API_BASE}/chat/completions"
@@ -716,6 +985,8 @@ async def chat(req: ChatRequest):
                 "temperature": 0.7,
                 "stream": True,
             }
+            buffer = ""
+            flushed_clean = False
             async with httpx.AsyncClient(timeout=120) as client:
                 async with client.stream("POST", url, json=payload, headers=headers) as resp:
                     async for line in resp.aiter_lines():
@@ -726,15 +997,41 @@ async def chat(req: ChatRequest):
                             break
                         try:
                             delta = json.loads(raw)["choices"][0]["delta"].get("content", "")
-                            if delta:
-                                yield chunk(delta)
                         except Exception:
-                            pass
+                            continue
+                        if not delta:
+                            continue
+                        if flushed_clean:
+                            yield chunk(delta)
+                            continue
+                        # Hold back the first ~60 chars to check for leaked tool-call
+                        # syntax before it ever reaches the user.
+                        buffer += delta
+                        if looks_like_tool_leak(buffer):
+                            logger.warning(
+                                f"[LEAK] session={req.session_id} final stream emitted "
+                                f"raw tool-call markup: {buffer[:300]!r}"
+                            )
+                            yield chunk(
+                                "I ran into trouble producing a clean answer for that. "
+                                "Could you try rephrasing the request?"
+                            )
+                            buffer = ""
+                            flushed_clean = True  # stop inspecting; further deltas (if any) pass through
+                            break
+                        if len(buffer) >= 60:
+                            yield chunk(buffer)
+                            buffer = ""
+                            flushed_clean = True
+            if buffer and not flushed_clean:
+                yield chunk(buffer)
 
         except Exception as top_err:
             # Catch-all: send readable error to frontend instead of dropping connection
+            logger.error(f"[CHAT ERROR] session={req.session_id} error={top_err}\n{traceback.format_exc()}")
             yield error(str(top_err))
 
-        yield json.dumps({"t": "e"}) + "\n"
+        async for ev in finish():
+            yield ev
 
     return StreamingResponse(event_stream(), media_type="text/plain")
