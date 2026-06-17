@@ -293,12 +293,26 @@ Purchase Order:
   project.task     — Tasks
   mrp.production   — Manufacturing orders
 
+═══ CUSTOM MODULES — IF A RECORD/MODEL CAN'T BE FOUND ═══
+Many clients have custom-built modules (e.g. their own "Purchase Requisition", approval
+flows, custom reports). If 1-2 searches on the obvious standard model(s) return 0 records,
+do NOT immediately tell the user "not found". Instead discover the real model first:
+  odoo_search ir.model [['model','ilike','KEYWORD']] ['model','name'] limit=20
+  (try the KEYWORD from the user's term, e.g. 'requisition', 'royalty', 'approval')
+Then odoo_fields <found_model> to see its fields, and odoo_search/odoo_count on it directly.
+Only report "not found" after trying this ir.model lookup.
+
 ═══ EXPORT / DOWNLOAD ═══
   When user asks to export, download, or get a file:
   1. Use odoo_export with model, domain, fields, and a descriptive filename (e.g. 'invoices_2024.csv')
   2. The tool returns {download_url: '/download/filename.csv', count: N}
   3. Present the link as: [Download invoices_2024.csv](/download/invoices_2024.csv)
   4. ALWAYS format the link in markdown link syntax so the user can click it directly.
+
+═══ RESPONSE FORMAT — CRITICAL ═══
+- NEVER output raw JSON, raw tool results, or a "Raw System Data" / "System Data" section.
+- Present data in clean tables, bullet points, or plain sentences only.
+- If user asks for raw data explicitly, show only the specific fields they asked for — still formatted, not a JSON dump.
 
 Always confirm with user before deleting. Show created record ID after creation. Answer in user's language."""
 
