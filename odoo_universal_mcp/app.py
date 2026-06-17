@@ -1,9 +1,9 @@
 #!/usr/bin/env python3.12
-import os, io, json, base64, uuid, csv
+import os, io, json, base64, uuid, csv, datetime, threading
 import httpx
 from pathlib import Path
-from fastapi import FastAPI, UploadFile, File, HTTPException
-from fastapi.responses import StreamingResponse, FileResponse
+from fastapi import FastAPI, UploadFile, File, HTTPException, Query
+from fastapi.responses import StreamingResponse, FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from typing import Optional
@@ -13,6 +13,65 @@ from odoo_client import OdooClient
 # Downloads folder (next to app.py)
 DOWNLOADS_DIR = Path(__file__).parent / "downloads"
 DOWNLOADS_DIR.mkdir(exist_ok=True)
+
+# Trace log (one JSON per conversation)
+TRACES_FILE = Path(__file__).parent / "logs" / "traces.jsonl"
+TRACES_FILE.parent.mkdir(exist_ok=True)
+_traces_lock = threading.Lock()
+
+
+def _write_trace(trace: dict) -> None:
+    with _traces_lock:
+        with open(TRACES_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(trace, default=str) + "\n")
+
+
+def _args_summary(fn: str, args: dict) -> str:
+    """Short human-readable summary of tool call arguments."""
+    if fn in ("odoo_search", "odoo_count", "odoo_fields", "odoo_export"):
+        model = args.get("model", "?")
+        domain = args.get("domain", [])
+        fields = args.get("fields", [])
+        parts = [f"model={model}"]
+        if domain:
+            parts.append(f"domain={json.dumps(domain)[:80]}")
+        if fields:
+            fstr = ",".join(str(f) for f in fields[:6])
+            if len(fields) > 6:
+                fstr += "…"
+            parts.append(f"fields=[{fstr}]")
+        if fn == "odoo_search":
+            parts.append(f"limit={args.get('limit', 50)}")
+        return " | ".join(parts)
+    if fn == "odoo_create":
+        keys = list((args.get("values") or {}).keys())
+        return f"model={args.get('model','?')} | values_keys=[{','.join(keys[:8])}]"
+    if fn == "odoo_write":
+        keys = list((args.get("values") or {}).keys())
+        return f"model={args.get('model','?')} | ids={args.get('ids',[])} | keys=[{','.join(keys)}]"
+    if fn == "odoo_action":
+        return f"model={args.get('model','?')} | method={args.get('method','?')} | ids={args.get('ids',[])}"
+    if fn == "odoo_unlink":
+        return f"model={args.get('model','?')} | ids={args.get('ids',[])}"
+    return json.dumps(args, default=str)[:120]
+
+
+def _result_summary(fn: str, data) -> str:
+    """Short human-readable summary of tool result."""
+    if isinstance(data, list):
+        return f"{len(data)} record(s)"
+    if isinstance(data, dict):
+        if "error" in data:
+            return f"ERROR: {str(data['error'])[:120]}"
+        if "id" in data:
+            return f"created id={data['id']}" + (f" ref={data.get('reference','')}" if data.get('reference') else "")
+        if "count" in data:
+            return f"count={data['count']}"
+        if "download_url" in data:
+            return f"export {data['download_url']} ({data.get('records_count',0)} rows)"
+        if data.get("success"):
+            return (data.get("message") or "ok")[:80]
+    return str(data)[:80]
 
 load_dotenv()
 
@@ -305,6 +364,8 @@ do NOT immediately tell the user "not found". Instead discover the real model fi
   (try the KEYWORD from the user's term, e.g. 'requisition', 'royalty', 'approval')
 Then odoo_fields <found_model> to see its fields, and odoo_search/odoo_count on it directly.
 Only report "not found" after trying this ir.model lookup.
+NEVER assume field names — always call odoo_fields on the model first, then use only the
+field names that actually exist in the response.
 
 ═══ EXPORT / DOWNLOAD ═══
   When user asks to export, download, or get a file:
@@ -663,6 +724,11 @@ async def chat(req: ChatRequest):
         else:
             base.append({"role": m.role, "content": m.content})
 
+    _LEAK_MARKERS = ("<|DSML|", "tool_calls>", "invoke name=", "parameter name=")
+
+    def _looks_like_leak(text: str) -> bool:
+        return any(m in text for m in _LEAK_MARKERS)
+
     async def event_stream():
         def status(msg: str) -> str:
             return json.dumps({"t": "s", "m": msg}) + "\n"
@@ -680,14 +746,33 @@ async def chat(req: ChatRequest):
         }
 
         tool_msgs = list(base)
+        leak_retried = False
+        max_iter = int(os.getenv("MAX_ITERATIONS", "25"))
+
+        # ── Trace setup ────────────────────────────────────────────────────
+        _trace: dict = {
+            "trace_id": str(uuid.uuid4())[:8],
+            "ts": datetime.datetime.utcnow().isoformat(timespec="seconds"),
+            "session_id": req.session_id or "none",
+            "odoo_db": session["db"] if session else None,
+            "prompt": req.messages[-1].content[:300] if req.messages else "",
+            "has_odoo": bool(odoo),
+            "steps": [],
+            "status": "running",
+        }
+        _t0 = datetime.datetime.utcnow()
+        _step = 0
+        _trace_saved = False  # guard against double-write from early return + finally
 
         try:
-            # ── Tool-calling loop (max 10 iterations) ─────────────────────
+            # ── Tool-calling loop ──────────────────────────────────────────
             if odoo:
-                for iteration in range(10):
+                for iteration in range(max_iter):
                     try:
                         result = await deepseek_tool_call(tool_msgs, ODOO_TOOLS)
                     except Exception as e:
+                        _trace["status"] = "deepseek_error"
+                        _trace["final_error"] = str(e)[:300]
                         yield error(f"DeepSeek call failed: {e}")
                         yield json.dumps({"t": "e"}) + "\n"
                         return
@@ -697,6 +782,25 @@ async def chat(req: ChatRequest):
                     # No more tool calls — yield content and finish
                     if choice["finish_reason"] != "tool_calls":
                         content = (choice["message"].get("content") or "").strip()
+                        if content and _looks_like_leak(content):
+                            if not leak_retried:
+                                leak_retried = True
+                                _trace["steps"].append({"step": _step, "type": "dsml_leak_detected", "retrying": True})
+                                tool_msgs.append(choice["message"])
+                                tool_msgs.append({
+                                    "role": "user",
+                                    "content": (
+                                        "Your last response contained malformed tool-call syntax. "
+                                        "Either call a tool properly, or reply in plain natural language only — "
+                                        "do not emit any XML/tag-like syntax."
+                                    ),
+                                })
+                                continue
+                            _trace["steps"].append({"step": _step, "type": "dsml_leak_fatal"})
+                            _trace["status"] = "leak"
+                            content = "I ran into trouble completing that. Please try rephrasing."
+                        else:
+                            _trace["status"] = "success"
                         if content:
                             for i in range(0, len(content), 40):
                                 yield chunk(content[i:i+40])
@@ -757,6 +861,15 @@ async def chat(req: ChatRequest):
 
                         yield status(f"{icon} {verb} {model_name}…")
 
+                        # ── Record tool call in trace ──────────────────────
+                        _step += 1
+                        _trace["steps"].append({
+                            "step": _step,
+                            "type": "tool_call",
+                            "tool": fn,
+                            "summary": _args_summary(fn, args),
+                        })
+
                         # ── Execute tool safely ────────────────────────────
                         try:
                             data = run_odoo_tool(fn, args, odoo)
@@ -768,10 +881,24 @@ async def chat(req: ChatRequest):
                                 yield status(f"✅ {data.get('message', model_name + ' done')}")
                             else:
                                 yield status(f"✅ {model_name} done")
+                            _trace["steps"].append({
+                                "step": _step,
+                                "type": "tool_result",
+                                "tool": fn,
+                                "ok": True,
+                                "summary": _result_summary(fn, data),
+                            })
                         except Exception as e:
                             short_err = str(e)[:200]
                             data = {"error": str(e)}
                             yield status(f"⚠️ {model_name}: {short_err}")
+                            _trace["steps"].append({
+                                "step": _step,
+                                "type": "tool_error",
+                                "tool": fn,
+                                "ok": False,
+                                "error": str(e)[:200],
+                            })
 
                         tool_msgs.append({
                             "role": "tool",
@@ -779,7 +906,16 @@ async def chat(req: ChatRequest):
                             "content": json.dumps(data, default=str),
                         })
 
+                _trace["steps"].append({"step": _step, "type": "iteration_limit_reached", "max": max_iter})
+                _trace["status"] = "limit_reached"
                 yield status("⚠️ Reached tool call limit — summarising…")
+                tool_msgs.append({
+                    "role": "user",
+                    "content": (
+                        "You've reached the tool call limit. Do NOT emit any tool-call syntax — "
+                        "summarize what you found in plain natural language only."
+                    ),
+                })
 
             # ── Stream final response ──────────────────────────────────────
             url = f"{DEEPSEEK_API_BASE}/chat/completions"
@@ -793,6 +929,8 @@ async def chat(req: ChatRequest):
                 "temperature": 0.7,
                 "stream": True,
             }
+            buf = ""
+            buf_flushed = False
             async with httpx.AsyncClient(timeout=120) as client:
                 async with client.stream("POST", url, json=payload, headers=headers) as resp:
                     async for line in resp.aiter_lines():
@@ -803,15 +941,168 @@ async def chat(req: ChatRequest):
                             break
                         try:
                             delta = json.loads(raw)["choices"][0]["delta"].get("content", "")
-                            if delta:
-                                yield chunk(delta)
                         except Exception:
-                            pass
+                            continue
+                        if not delta:
+                            continue
+                        if buf_flushed:
+                            yield chunk(delta)
+                            continue
+                        buf += delta
+                        if _looks_like_leak(buf):
+                            _trace["steps"].append({"step": _step, "type": "stream_leak_detected"})
+                            _trace["status"] = "leak"
+                            yield chunk("I ran into trouble producing a clean answer. Please try rephrasing.")
+                            buf = ""
+                            buf_flushed = True
+                            break
+                        if len(buf) >= 60:
+                            yield chunk(buf)
+                            buf = ""
+                            buf_flushed = True
+            if buf and not buf_flushed:
+                yield chunk(buf)
+
+            if _trace["status"] == "running":
+                _trace["status"] = "success"
 
         except Exception as top_err:
+            _trace["status"] = "error"
+            _trace["final_error"] = str(top_err)[:300]
             # Catch-all: send readable error to frontend instead of dropping connection
             yield error(str(top_err))
+
+        finally:
+            if not _trace_saved:
+                _trace_saved = True
+                _trace["duration_ms"] = int((datetime.datetime.utcnow() - _t0).total_seconds() * 1000)
+                if _trace.get("status") == "running":
+                    _trace["status"] = "unknown"
+                _write_trace(_trace)
 
         yield json.dumps({"t": "e"}) + "\n"
 
     return StreamingResponse(event_stream(), media_type="text/plain")
+
+
+# ── Admin: error / trace log viewer ──────────────────────────────────────────
+
+@app.get("/admin/traces", response_class=HTMLResponse)
+async def admin_traces(n: int = Query(default=50, ge=1, le=500)):
+    """View the last N conversation traces as an HTML table."""
+    if not TRACES_FILE.exists():
+        traces = []
+    else:
+        lines = TRACES_FILE.read_text(encoding="utf-8").splitlines()
+        traces = []
+        for line in reversed(lines[-n:]):
+            try:
+                traces.append(json.loads(line))
+            except Exception:
+                pass
+
+    STATUS_COLOR = {
+        "success": "#22c55e",
+        "error": "#ef4444",
+        "deepseek_error": "#ef4444",
+        "leak": "#f97316",
+        "limit_reached": "#eab308",
+        "unknown": "#6b7280",
+        "running": "#3b82f6",
+    }
+
+    rows_html = ""
+    for t in traces:
+        steps_html = ""
+        for s in t.get("steps", []):
+            stype = s.get("type", "")
+            icon = {
+                "tool_call": "→",
+                "tool_result": "✓",
+                "tool_error": "✗",
+                "dsml_leak_detected": "⚠ DSML-leak (retrying)",
+                "dsml_leak_fatal": "✗ DSML-leak (fatal)",
+                "stream_leak_detected": "✗ stream-leak",
+                "iteration_limit_reached": "⚠ limit",
+            }.get(stype, stype)
+            color = "#ef4444" if "error" in stype or "fatal" in stype or "limit" in stype else (
+                "#f97316" if "leak" in stype or "warn" in stype else
+                "#22c55e" if stype == "tool_result" else "#e2e8f0"
+            )
+            detail = s.get("summary") or s.get("error") or s.get("max") or ""
+            tool = s.get("tool", "")
+            steps_html += (
+                f'<div style="padding:2px 0;color:{color};font-size:12px">'
+                f'<b>{icon}</b> {tool} <span style="color:#94a3b8">{detail}</span></div>'
+            )
+
+        sid = t.get("trace_id", "?")
+        ts = t.get("ts", "")
+        status = t.get("status", "?")
+        color = STATUS_COLOR.get(status, "#6b7280")
+        db = t.get("odoo_db") or "—"
+        prompt = t.get("prompt", "")[:120]
+        dur = t.get("duration_ms", 0)
+        ferr = t.get("final_error", "")
+
+        rows_html += f"""
+        <tr>
+          <td style="white-space:nowrap;color:#94a3b8;font-size:11px">{ts}</td>
+          <td style="font-family:monospace;font-size:11px">{sid}</td>
+          <td style="color:#94a3b8;font-size:11px">{db}</td>
+          <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="{prompt}">{prompt}</td>
+          <td style="text-align:center"><span style="background:{color};color:#000;border-radius:4px;padding:1px 6px;font-size:11px">{status}</span></td>
+          <td>{steps_html}</td>
+          <td style="color:#ef4444;font-size:11px">{ferr}</td>
+          <td style="color:#94a3b8;font-size:11px;text-align:right">{dur}ms</td>
+        </tr>"""
+
+    html = f"""<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Trace Log</title>
+  <style>
+    body {{ background:#0f172a; color:#e2e8f0; font-family:sans-serif; padding:20px; }}
+    h2 {{ margin-bottom:12px; }}
+    table {{ border-collapse:collapse; width:100%; font-size:13px; }}
+    th {{ background:#1e293b; padding:8px 10px; text-align:left; color:#94a3b8; position:sticky; top:0; }}
+    td {{ padding:6px 10px; border-bottom:1px solid #1e293b; vertical-align:top; }}
+    tr:hover td {{ background:#1e293b33; }}
+    a {{ color:#60a5fa; text-decoration:none; }}
+  </style>
+</head>
+<body>
+  <h2>Trace Log — last {len(traces)} of {n} requested
+    &nbsp; <a href="/admin/traces?n=100">100</a>
+    &nbsp; <a href="/admin/traces?n=200">200</a>
+    &nbsp; <a href="/admin/traces?n=500">500</a>
+  </h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Time</th><th>ID</th><th>DB</th><th>Prompt</th>
+        <th>Status</th><th>Steps</th><th>Error</th><th>ms</th>
+      </tr>
+    </thead>
+    <tbody>{rows_html}</tbody>
+  </table>
+</body>
+</html>"""
+    return HTMLResponse(content=html)
+
+
+@app.get("/admin/traces.json")
+async def admin_traces_json(n: int = Query(default=50, ge=1, le=500)):
+    """Raw JSON dump of last N traces."""
+    if not TRACES_FILE.exists():
+        return {"traces": [], "total": 0}
+    lines = TRACES_FILE.read_text(encoding="utf-8").splitlines()
+    total = len(lines)
+    traces = []
+    for line in reversed(lines[-n:]):
+        try:
+            traces.append(json.loads(line))
+        except Exception:
+            pass
+    return {"traces": traces, "total": total}
