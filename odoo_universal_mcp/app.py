@@ -314,7 +314,10 @@ Only report "not found" after trying this ir.model lookup.
 - Present data in clean tables, bullet points, or plain sentences only.
 - If user asks for raw data explicitly, show only the specific fields they asked for — still formatted, not a JSON dump.
 
-Always confirm with user before deleting. Show created record ID after creation. Answer in user's language."""
+Always confirm with user before deleting. Show created record ID after creation.
+LANGUAGE RULE: Always reply in the exact language the user used in their LATEST message.
+If they wrote in English → reply in English. If Arabic → Arabic. If Hindi/Gujarati → Hindi/Gujarati.
+Never switch language based on data content or previous messages."""
 
 SYSTEM_PLAIN = (
     "You are an expert Odoo ERP assistant. "
