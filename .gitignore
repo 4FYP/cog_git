@@ -5,6 +5,7 @@ venv/
 .env
 .secret_key
 *.log
+logs/
 sessions_data/
 chroma_db/
 chat_sessions.json

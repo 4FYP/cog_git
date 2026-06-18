@@ -868,7 +868,19 @@ async def chat(req: ChatRequest):
     if req.session_id and not session:
         raise HTTPException(status_code=401, detail="session_expired")
     odoo: Optional[OdooClient] = session["client"] if session else None
-    system = SYSTEM_WITH_ODOO if odoo else SYSTEM_PLAIN
+    if odoo and session:
+        system = (
+            SYSTEM_WITH_ODOO
+            + f"\n\n═══ CURRENT SESSION ═══\n"
+            f"You are connected to Odoo as:\n"
+            f"  Username : {session.get('username', 'unknown')}\n"
+            f"  Database : {session.get('db', 'unknown')}\n"
+            f"  URL      : {session.get('url', 'unknown')}\n"
+            f"If the user asks which user/login/account you are using, answer ONLY from this info. "
+            f"Do NOT call any tool to fetch res.users or res.partner. Just reply directly."
+        )
+    else:
+        system = SYSTEM_PLAIN
 
     # Build base messages
     base: list[dict] = [{"role": "system", "content": system}]
