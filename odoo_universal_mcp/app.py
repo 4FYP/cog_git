@@ -1,5 +1,5 @@
 #!/usr/bin/env python3.12
-import os, io, json, base64, uuid, csv, urllib.parse, datetime, threading
+import os, io, json, base64, uuid, csv, urllib.parse, datetime, threading, time
 import httpx
 from pathlib import Path
 from fastapi import FastAPI, UploadFile, File, HTTPException, Query
@@ -30,11 +30,13 @@ def _write_trace(trace: dict) -> None:
 load_dotenv()
 
 DEEPSEEK_API_KEY  = os.getenv("DEEPSEEK_API_KEY")
-DEEPSEEK_MODEL    = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
-DEEPSEEK_API_BASE = os.getenv("DEEPSEEK_API_BASE", "https://api.deepseek.com")
+DEEPSEEK_MODEL      = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+DEEPSEEK_TOOL_MODEL = os.getenv("DEEPSEEK_TOOL_MODEL", "deepseek-chat")
+DEEPSEEK_API_BASE   = os.getenv("DEEPSEEK_API_BASE", "https://api.deepseek.com")
 
-ODOO_URL = os.getenv("ODOO_URL", "")
-ODOO_DB  = os.getenv("ODOO_DB",  "")
+ODOO_URL           = os.getenv("ODOO_URL", "")
+ODOO_DB            = os.getenv("ODOO_DB",  "")
+LLAMA_CLOUD_API_KEY = os.getenv("LLAMA_CLOUD_API_KEY", "")
 
 GOOGLE_CLIENT_ID     = os.getenv("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
@@ -363,6 +365,14 @@ Rules:
 - NEVER assume field names — use the fields list returned by odoo_schema_search directly.
 - Report "not found" only after both odoo_schema_search AND ir.model search return nothing.
 
+═══ EFFICIENCY RULES — CRITICAL ═══
+- NEVER call odoo_fields on a model you already got fields from via odoo_schema_search — use those fields directly.
+- NEVER call odoo_fields or odoo_schema_search on the same model more than once per conversation.
+- NEVER retry the exact same action method that already returned a Fault/error — try a different method or approach immediately.
+- For approval workflows: if standard buttons (action_confirm, button_approve, action_validate) fail, immediately do odoo_schema_search "approval workflow" to find the custom approval model — do NOT keep retrying standard buttons.
+- Batch as many tool calls as possible in a single response (call multiple tools at once instead of one at a time).
+- Do NOT call odoo_search to verify a record exists before acting on it if the user already told you the record ID or name.
+
 ═══ EXPORT / DOWNLOAD ═══
   When user asks to export, download, or get a file:
   1. Use odoo_export with model, domain, fields, and a descriptive filename (e.g. 'invoices_2024.csv')
@@ -689,8 +699,12 @@ async def upload(file: UploadFile = File(...)):
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
 
     if ext in MIME_MAP:
-        return {"type":"image","content":base64.b64encode(data).decode(),
-                "mime":MIME_MAP[ext],"filename":filename}
+        lp_text = await _llamaparse_extract(data, filename)
+        if lp_text and not lp_text.startswith("[LlamaParse error"):
+            content = lp_text if len(lp_text) > 10 else "[Image has no readable text content]"
+        else:
+            content = lp_text or "[Could not extract text from image — check server logs]"
+        return {"type":"text","content":content,"filename":filename}
 
     if ext in ("xlsx","xls"):
         try:
@@ -725,22 +739,37 @@ async def upload(file: UploadFile = File(...)):
         return {"type":"text","content":text,"filename":filename}
 
     if ext == "pdf":
+        text = ""
         try:
             from pypdf import PdfReader
             reader = PdfReader(io.BytesIO(data))
             text = "\n\n".join(p.extract_text() or "" for p in reader.pages).strip()
-            if not text: text = "[PDF has no extractable text]"
-        except Exception as e:
-            text = f"[PDF error: {e}]"
+        except Exception:
+            pass
+        # Scanned/image PDF — fall back to LlamaParse
+        if len(text) < 100:
+            lp_text = await _llamaparse_extract(data, filename)
+            if lp_text and not lp_text.startswith("[LlamaParse error"):
+                text = lp_text
+        if not text:
+            text = "[PDF has no extractable text]"
         return {"type":"text","content":text,"filename":filename}
 
     if ext == "docx":
+        text = ""
         try:
             from docx import Document
             doc = Document(io.BytesIO(data))
             text = "\n".join(p.text for p in doc.paragraphs if p.text)
-        except Exception as e:
-            text = f"[DOCX error: {e}]"
+        except Exception:
+            pass
+        # Empty DOCX (tables-only or complex layout) — fall back to LlamaParse
+        if len(text) < 50:
+            lp_text = await _llamaparse_extract(data, filename)
+            if lp_text and not lp_text.startswith("[LlamaParse error"):
+                text = lp_text
+        if not text:
+            text = "[DOCX has no extractable text]"
         return {"type":"text","content":text,"filename":filename}
 
     if ext in TEXT_EXTS:
@@ -752,6 +781,35 @@ async def upload(file: UploadFile = File(...)):
         return {"type":"unsupported","content":"","filename":filename}
 
 
+# ── LlamaParse helper ─────────────────────────────────────────────────────────
+async def _llamaparse_extract(data: bytes, filename: str) -> str:
+    """Extract text from a file using LlamaParse API (for scanned/complex docs)."""
+    if not LLAMA_CLOUD_API_KEY:
+        print("[LlamaParse] LLAMA_CLOUD_API_KEY is not set — skipping")
+        return ""
+    import tempfile, os as _os
+    tmp_path = None
+    try:
+        from llama_parse import LlamaParse
+        ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "bin"
+        with tempfile.NamedTemporaryFile(suffix=f".{ext}", delete=False) as tmp:
+            tmp.write(data)
+            tmp_path = tmp.name
+        print(f"[LlamaParse] Parsing {filename} ({len(data)} bytes) via API...")
+        parser = LlamaParse(api_key=LLAMA_CLOUD_API_KEY, result_type="markdown")
+        documents = await parser.aload_data(tmp_path)
+        text = "\n\n".join(doc.text for doc in documents).strip()
+        print(f"[LlamaParse] Extracted {len(text)} chars from {filename}")
+        return text
+    except Exception as e:
+        print(f"[LlamaParse] ERROR for {filename}: {e}")
+        return f"[LlamaParse error: {e}]"
+    finally:
+        if tmp_path:
+            try: _os.unlink(tmp_path)
+            except: pass
+
+
 # ── DeepSeek helpers ──────────────────────────────────────────────────────────
 async def deepseek_tool_call(messages: list, tools: list) -> dict:
     """Non-streaming call — used for tool-calling loop."""
@@ -759,7 +817,7 @@ async def deepseek_tool_call(messages: list, tools: list) -> dict:
     headers = {"Authorization": f"Bearer {DEEPSEEK_API_KEY}",
                "Content-Type": "application/json"}
     payload = {
-        "model": DEEPSEEK_MODEL,
+        "model": DEEPSEEK_TOOL_MODEL,
         "messages": messages,
         "tools": tools,
         "tool_choice": "auto",
@@ -869,6 +927,11 @@ async def chat(req: ChatRequest):
         raise HTTPException(status_code=401, detail="session_expired")
     odoo: Optional[OdooClient] = session["client"] if session else None
     if odoo and session:
+        _session_ctx = (
+            f"Odoo user: {session.get('username','unknown')} | "
+            f"DB: {session.get('db','unknown')} | "
+            f"URL: {session.get('url','unknown')}"
+        )
         system = (
             SYSTEM_WITH_ODOO
             + f"\n\n═══ CURRENT SESSION ═══\n"
@@ -879,8 +942,11 @@ async def chat(req: ChatRequest):
             f"If the user asks which user/login/account you are using, answer ONLY from this info. "
             f"Do NOT call any tool to fetch res.users or res.partner. Just reply directly."
         )
+        _system_type = "odoo"
     else:
+        _session_ctx = "No Odoo connection"
         system = SYSTEM_PLAIN
+        _system_type = "plain"
 
     # Build base messages
     base: list[dict] = [{"role": "system", "content": system}]
@@ -907,6 +973,35 @@ async def chat(req: ChatRequest):
         return any(m in text for m in _LEAK_MARKERS)
 
     async def event_stream():
+        _trace_id = str(uuid.uuid4())[:8]
+        _trace_ts = datetime.datetime.utcnow().isoformat(timespec="seconds") + "Z"
+        _trace_start = time.monotonic()
+        _trace_steps: list[dict] = []
+        _trace_status = "success"
+        _trace_error = ""
+
+        def _flush_trace(st: str, err: str = "") -> None:
+            user_prompt = (req.messages[-1].content or "") if req.messages else ""
+            attachment_note = f" [+{req.attachment.filename}]" if req.attachment else ""
+            _write_trace({
+                "trace_id": _trace_id,
+                "ts": _trace_ts,
+                "status": st,
+                "odoo_db": session.get("db") if session else None,
+                "prompt": user_prompt[:120] + attachment_note,
+                "full_prompt": user_prompt + attachment_note,
+                "system_type": _system_type,
+                "system_context": _session_ctx,
+                "final_prompt": (
+                    f"[System: {_system_type.upper()} | {_session_ctx}]\n"
+                    f"[User]: {user_prompt[:200]}{attachment_note}"
+                ),
+                "final_response": _trace_response[:1000],
+                "duration_ms": int((time.monotonic() - _trace_start) * 1000),
+                "final_error": err,
+                "steps": _trace_steps,
+            })
+
         def status(msg: str) -> str:
             return json.dumps({"t": "s", "m": msg}) + "\n"
 
@@ -926,6 +1021,7 @@ async def chat(req: ChatRequest):
         tool_msgs = list(base)
         leak_retried = False
         max_iter = int(os.getenv("MAX_ITERATIONS", "25"))
+        _trace_response = ""
 
         try:
             # ── Tool-calling loop ──────────────────────────────────────────
@@ -934,6 +1030,7 @@ async def chat(req: ChatRequest):
                     try:
                         result = await deepseek_tool_call(tool_msgs, ODOO_TOOLS)
                     except Exception as e:
+                        _flush_trace("deepseek_error", str(e))
                         yield error(f"DeepSeek call failed: {e}")
                         yield json.dumps({"t": "e"}) + "\n"
                         return
@@ -945,6 +1042,7 @@ async def chat(req: ChatRequest):
                         content = (choice["message"].get("content") or "").strip()
                         if content and _looks_like_leak(content):
                             if not leak_retried:
+                                _trace_steps.append({"type": "dsml_leak_detected"})
                                 leak_retried = True
                                 tool_msgs.append(choice["message"])
                                 tool_msgs.append({
@@ -956,10 +1054,13 @@ async def chat(req: ChatRequest):
                                     ),
                                 })
                                 continue
+                            _trace_steps.append({"type": "dsml_leak_fatal"})
                             content = "I ran into trouble completing that. Please try rephrasing."
                         if content:
+                            _trace_response = content
                             for i in range(0, len(content), 40):
                                 yield chunk(content[i:i+40])
+                        _flush_trace("success")
                         yield json.dumps({"t": "e"}) + "\n"
                         return
 
@@ -1024,6 +1125,7 @@ async def chat(req: ChatRequest):
                             model_name = args.get("model", fn)
                             verb = "Querying"
 
+                        _trace_steps.append({"type": "tool_call", "tool": fn, "summary": f"{verb} {model_name}", "args": args})
                         yield status(f"{icon} {verb} {model_name}…")
 
                         # ── Execute tool safely ────────────────────────────
@@ -1044,17 +1146,23 @@ async def chat(req: ChatRequest):
                                     }
                             else:
                                 data = run_odoo_tool(fn, args, odoo)
+                            _rp = json.dumps(data, default=str)[:400]
                             if isinstance(data, list):
+                                _trace_steps.append({"type": "tool_result", "tool": fn, "summary": f"{len(data)} record(s)", "result_preview": _rp})
                                 yield status(f"✅ {model_name}: {len(data)} record(s)")
                             elif isinstance(data, dict) and "id" in data:
+                                _trace_steps.append({"type": "tool_result", "tool": fn, "summary": f"ID:{data['id']}", "result_preview": _rp})
                                 yield status(f"✅ Created {model_name} — ID: {data['id']}")
                             elif isinstance(data, dict) and data.get("success"):
+                                _trace_steps.append({"type": "tool_result", "tool": fn, "summary": "success", "result_preview": _rp})
                                 yield status(f"✅ {data.get('message', model_name + ' done')}")
                             else:
+                                _trace_steps.append({"type": "tool_result", "tool": fn, "result_preview": _rp})
                                 yield status(f"✅ {model_name} done")
                         except Exception as e:
                             short_err = str(e)[:200]
                             data = {"error": str(e)}
+                            _trace_steps.append({"type": "tool_error", "tool": fn, "error": short_err, "result_preview": short_err})
                             yield status(f"⚠️ {model_name}: {short_err}")
 
                         tool_msgs.append({
@@ -1063,6 +1171,7 @@ async def chat(req: ChatRequest):
                             "content": json.dumps(data, default=str),
                         })
 
+                _trace_steps.append({"type": "iteration_limit_reached", "max": max_iter})
                 yield status("⚠️ Reached tool call limit — summarising…")
                 tool_msgs.append({
                     "role": "user",
@@ -1100,11 +1209,14 @@ async def chat(req: ChatRequest):
                             continue
                         if not delta:
                             continue
+                        if len(_trace_response) < 1000:
+                            _trace_response += delta
                         if buf_flushed:
                             yield chunk(delta)
                             continue
                         buf += delta
                         if _looks_like_leak(buf):
+                            _trace_steps.append({"type": "stream_leak_detected"})
                             yield chunk("I ran into trouble producing a clean answer. Please try rephrasing.")
                             buf = ""
                             buf_flushed = True
@@ -1118,8 +1230,11 @@ async def chat(req: ChatRequest):
 
         except Exception as top_err:
             # Catch-all: send readable error to frontend instead of dropping connection
+            _trace_status = "error"
+            _trace_error = str(top_err)
             yield error(str(top_err))
 
+        _flush_trace(_trace_status, _trace_error)
         yield json.dumps({"t": "e"}) + "\n"
 
     return StreamingResponse(event_stream(), media_type="text/plain")
@@ -1184,17 +1299,89 @@ async def admin_traces(n: int = Query(default=50, ge=1, le=500)):
         prompt = t.get("prompt", "")[:120]
         dur = t.get("duration_ms", 0)
         ferr = t.get("final_error", "")
+        sys_type = t.get("system_type", "—")
+        sys_ctx = t.get("system_context", "")
+        final_prompt = t.get("final_prompt", "")
+        sys_badge_color = "#3b82f6" if sys_type == "odoo" else "#6b7280"
+        sys_html = (
+            f'<span style="background:{sys_badge_color};color:#fff;border-radius:3px;'
+            f'padding:1px 5px;font-size:10px;font-weight:bold">{sys_type.upper()}</span>'
+            f'<div style="color:#94a3b8;font-size:10px;margin-top:2px">{sys_ctx}</div>'
+        )
+
+        # Build expand detail — tool steps with args + results
+        expand_steps_html = ""
+        for s in t.get("steps", []):
+            stype = s.get("type", "")
+            stool = s.get("tool", "")
+            sargs = s.get("args", {})
+            sresult = s.get("result_preview", "")
+            serr = s.get("error", "")
+            if stype == "tool_call":
+                expand_steps_html += (
+                    f'<div style="margin:6px 0;background:#0f172a;border-radius:6px;padding:8px">'
+                    f'<div style="color:#60a5fa;font-weight:bold;margin-bottom:4px">→ {stool}</div>'
+                    f'<div style="color:#94a3b8;font-size:11px">Args: <code style="color:#e2e8f0">{json.dumps(sargs, default=str)[:300]}</code></div>'
+                    f'</div>'
+                )
+            elif stype == "tool_result":
+                expand_steps_html += (
+                    f'<div style="margin:-2px 0 6px 12px;background:#0d2010;border-left:2px solid #22c55e;padding:6px 8px;border-radius:0 4px 4px 0">'
+                    f'<div style="color:#22c55e;font-size:11px">✓ Result: <span style="color:#a3e635">{s.get("summary","")}</span></div>'
+                    f'<div style="color:#64748b;font-size:10px;margin-top:2px"><code>{sresult[:300]}</code></div>'
+                    f'</div>'
+                )
+            elif stype == "tool_error":
+                expand_steps_html += (
+                    f'<div style="margin:-2px 0 6px 12px;background:#200d0d;border-left:2px solid #ef4444;padding:6px 8px;border-radius:0 4px 4px 0">'
+                    f'<div style="color:#ef4444;font-size:11px">✗ Error: <code>{serr[:300]}</code></div>'
+                    f'</div>'
+                )
+            elif stype in ("dsml_leak_detected", "dsml_leak_fatal", "stream_leak_detected", "iteration_limit_reached"):
+                expand_steps_html += (
+                    f'<div style="color:#f97316;font-size:11px;padding:4px 0">⚠ {stype}</div>'
+                )
+
+        full_prompt_esc = t.get("full_prompt", "").replace("<", "&lt;").replace(">", "&gt;")
+        final_response_esc = t.get("final_response", "").replace("<", "&lt;").replace(">", "&gt;")
+        sys_ctx_esc = sys_ctx.replace("<", "&lt;").replace(">", "&gt;")
+
+        expand_html = f"""
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px">
+          <div>
+            <div style="color:#60a5fa;font-size:11px;font-weight:bold;margin-bottom:4px">USER PROMPT</div>
+            <div style="background:#0f172a;border-radius:6px;padding:10px;font-size:12px;white-space:pre-wrap;max-height:150px;overflow-y:auto">{full_prompt_esc}</div>
+          </div>
+          <div>
+            <div style="color:#a78bfa;font-size:11px;font-weight:bold;margin-bottom:4px">SYSTEM CONTEXT</div>
+            <div style="background:#0f172a;border-radius:6px;padding:10px;font-size:12px">{sys_ctx_esc}</div>
+          </div>
+        </div>
+        <div style="margin-bottom:12px">
+          <div style="color:#94a3b8;font-size:11px;font-weight:bold;margin-bottom:6px">TOOL STEPS</div>
+          {expand_steps_html or '<div style="color:#475569;font-size:11px">No tool calls</div>'}
+        </div>
+        <div>
+          <div style="color:#4ade80;font-size:11px;font-weight:bold;margin-bottom:4px">AI RESPONSE (snippet)</div>
+          <div style="background:#0f172a;border-radius:6px;padding:10px;font-size:12px;white-space:pre-wrap;max-height:200px;overflow-y:auto;color:#a3e635">{final_response_esc or '<span style="color:#475569">not captured</span>'}</div>
+        </div>"""
 
         rows_html += f"""
-        <tr>
+        <tr class="summary-row" onclick="toggleExpand('{sid}')" style="cursor:pointer">
           <td style="white-space:nowrap;color:#94a3b8;font-size:11px">{ts}</td>
           <td style="font-family:monospace;font-size:11px">{sid}</td>
           <td style="color:#94a3b8;font-size:11px">{db}</td>
-          <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="{prompt}">{prompt}</td>
+          <td style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="{prompt}">{prompt}</td>
+          <td style="max-width:200px">{sys_html}</td>
           <td style="text-align:center"><span style="background:{color};color:#000;border-radius:4px;padding:1px 6px;font-size:11px">{status}</span></td>
           <td>{steps_html}</td>
           <td style="color:#ef4444;font-size:11px">{ferr}</td>
           <td style="color:#94a3b8;font-size:11px;text-align:right">{dur}ms</td>
+        </tr>
+        <tr id="expand-{sid}" style="display:none">
+          <td colspan="9" style="background:#1a2236;padding:16px;border-bottom:2px solid #334155">
+            {expand_html}
+          </td>
         </tr>"""
 
     html = f"""<!DOCTYPE html>
@@ -1206,23 +1393,41 @@ async def admin_traces(n: int = Query(default=50, ge=1, le=500)):
     body {{ background:#0f172a; color:#e2e8f0; font-family:sans-serif; padding:20px; }}
     h2 {{ margin-bottom:12px; }}
     table {{ border-collapse:collapse; width:100%; font-size:13px; }}
-    th {{ background:#1e293b; padding:8px 10px; text-align:left; color:#94a3b8; position:sticky; top:0; }}
+    th {{ background:#1e293b; padding:8px 10px; text-align:left; color:#94a3b8; position:sticky; top:0; z-index:1; }}
     td {{ padding:6px 10px; border-bottom:1px solid #1e293b; vertical-align:top; }}
-    tr:hover td {{ background:#1e293b33; }}
+    .summary-row:hover td {{ background:#1e293b66; }}
+    .summary-row td:first-child {{ border-left:3px solid transparent; }}
+    .summary-row.expanded td:first-child {{ border-left:3px solid #60a5fa; }}
     a {{ color:#60a5fa; text-decoration:none; }}
+    code {{ background:#0f172a; padding:1px 4px; border-radius:3px; font-size:10px; }}
   </style>
+  <script>
+    function toggleExpand(sid) {{
+      const row = document.getElementById('expand-' + sid);
+      const summaryRows = document.querySelectorAll('.summary-row');
+      summaryRows.forEach(r => {{
+        if (r.getAttribute('onclick') === "toggleExpand('" + sid + "')") {{
+          r.classList.toggle('expanded');
+        }}
+      }});
+      if (row) {{
+        row.style.display = row.style.display === 'none' ? 'table-row' : 'none';
+      }}
+    }}
+  </script>
 </head>
 <body>
   <h2>Trace Log — last {len(traces)} of {n} requested
     &nbsp; <a href="/admin/traces?n=100">100</a>
     &nbsp; <a href="/admin/traces?n=200">200</a>
     &nbsp; <a href="/admin/traces?n=500">500</a>
+    &nbsp;&nbsp; <span style="color:#475569;font-size:12px">Click any row to expand full details</span>
   </h2>
   <table>
     <thead>
       <tr>
-        <th>Time</th><th>ID</th><th>DB</th><th>Prompt</th>
-        <th>Status</th><th>Steps</th><th>Error</th><th>ms</th>
+        <th>Time</th><th>ID</th><th>DB</th><th>User Prompt</th>
+        <th>System Context</th><th>Status</th><th>Steps</th><th>Error</th><th>ms</th>
       </tr>
     </thead>
     <tbody>{rows_html}</tbody>
