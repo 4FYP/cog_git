@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from typing import Optional
 from dotenv import load_dotenv
 from odoo_client import OdooClient
+import schema_indexer
 
 # Downloads folder (next to app.py)
 DOWNLOADS_DIR = Path(__file__).parent / "downloads"
@@ -53,6 +54,36 @@ sessions: dict[str, dict] = {}
 
 # ── Odoo tool definitions for DeepSeek ───────────────────────────────────────
 ODOO_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "odoo_schema_search",
+            "description": (
+                "Search the Odoo schema index to find the correct model name and key fields "
+                "for any concept (standard OR custom). Use this FIRST whenever you are unsure "
+                "which model to use. Returns matching models with their field list.\n"
+                "Examples:\n"
+                "  query='purchase requisition'  → finds custom requisition model + fields\n"
+                "  query='vendor bill expense'    → finds account.move (in_invoice) + fields\n"
+                "  query='approval workflow'      → finds approval-related custom models"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Natural language description of what you're looking for",
+                    },
+                    "top_k": {
+                        "type": "integer",
+                        "description": "Number of results to return (default 5)",
+                        "default": 5,
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -242,21 +273,21 @@ ODOO_TOOLS = [
 ]
 
 SYSTEM_WITH_ODOO = """CRITICAL — LANGUAGE RULE (highest priority, no exceptions):
-Always reply in the EXACT language of the user's latest message.
-English message → English reply. Arabic message → Arabic reply. Never switch based on data or history.
+ALWAYS reply in ENGLISH only. No matter what language the user writes in — Arabic, Hindi, Gujarati, or any other — your reply must ALWAYS be in English. No exceptions.
 
 You are an expert Odoo ERP assistant with FULL access to a live Odoo database.
 You can READ, CREATE, UPDATE, DELETE records and trigger workflow actions.
 
 ═══ TOOLS ═══
-odoo_search   → Read/fetch records
-odoo_count    → Count records
-odoo_fields   → Discover model fields
-odoo_create   → Create new record (returns ID)
-odoo_write    → Update existing records
-odoo_unlink   → Delete records
-odoo_export   → Export data as downloadable CSV (returns download_url)
-odoo_action   → Trigger workflow (confirm, validate, post, cancel…)
+odoo_schema_search → Find the right model + fields by natural language (use FIRST for unknown models)
+odoo_search        → Read/fetch records
+odoo_count         → Count records
+odoo_fields        → Discover model fields
+odoo_create        → Create new record (returns ID)
+odoo_write         → Update existing records
+odoo_unlink        → Delete records
+odoo_export        → Export data as downloadable CSV (returns download_url)
+odoo_action        → Trigger workflow (confirm, validate, post, cancel…)
 
 ═══ CURRENCY RULE — CRITICAL ═══
 - ALWAYS include 'currency_id' in fields for financial models
@@ -319,16 +350,18 @@ Purchase Order:
   project.task     — Tasks
   mrp.production   — Manufacturing orders
 
-═══ CUSTOM MODULES — IF A RECORD/MODEL CAN'T BE FOUND ═══
-Many clients have custom-built modules (e.g. their own "Purchase Requisition", approval
-flows, custom reports). If 1-2 searches on the obvious standard model(s) return 0 records,
-do NOT immediately tell the user "not found". Instead discover the real model first:
-  odoo_search ir.model [['model','ilike','KEYWORD']] ['model','name'] limit=20
-  (try the KEYWORD from the user's term, e.g. 'requisition', 'royalty', 'approval')
-Then odoo_fields <found_model> to see its fields, and odoo_search/odoo_count on it directly.
-Only report "not found" after trying this ir.model lookup.
-NEVER assume field names — always call odoo_fields on the model first, then use only the
-field names that actually exist in the response.
+═══ CUSTOM MODULES / UNKNOWN MODELS ═══
+This Odoo has a full schema index (standard + custom modules). Use it:
+  odoo_schema_search "purchase requisition"   → finds custom requisition model + all fields
+  odoo_schema_search "approval workflow"      → finds approval-related models
+  odoo_schema_search "royalty payment"        → finds custom royalty model
+
+Rules:
+- Call odoo_schema_search BEFORE searching ir.model — it is faster and covers custom modules.
+- Use the exact model name returned by odoo_schema_search in subsequent odoo_search/create/write calls.
+- If odoo_schema_search returns 0 results, THEN fall back to: odoo_search ir.model [['model','ilike','KEYWORD']]
+- NEVER assume field names — use the fields list returned by odoo_schema_search directly.
+- Report "not found" only after both odoo_schema_search AND ir.model search return nothing.
 
 ═══ EXPORT / DOWNLOAD ═══
   When user asks to export, download, or get a file:
@@ -341,16 +374,16 @@ field names that actually exist in the response.
 - NEVER output raw JSON, raw tool results, or a "Raw System Data" / "System Data" section.
 - Present data in clean tables, bullet points, or plain sentences only.
 - If user asks for raw data explicitly, show only the specific fields they asked for — still formatted, not a JSON dump.
+- NEVER show technical Odoo model names (e.g. requisition.approvals, sale.order, account.move) to the user.
+  Use only the human-readable Name (e.g. "Requisition Approvals", "Sales Order", "Invoice").
+  Model names are internal — users do not understand them and should never see them.
 
 Always confirm with user before deleting. Show created record ID after creation.
-LANGUAGE RULE: Always reply in the exact language the user used in their LATEST message.
-If they wrote in English → reply in English. If Arabic → Arabic. If Hindi/Gujarati → Hindi/Gujarati.
-Never switch language based on data content or previous messages."""
+LANGUAGE RULE: ALWAYS reply in English only. No matter what language the user writes in, always respond in English."""
 
 SYSTEM_PLAIN = (
     "CRITICAL — LANGUAGE RULE (highest priority, no exceptions): "
-    "Always reply in the EXACT language of the user's latest message. "
-    "English message → English reply. Arabic message → Arabic reply. Never switch based on data or history. "
+    "ALWAYS reply in English only. No matter what language the user writes in, always respond in English. "
     "You are an expert Odoo ERP assistant. "
     "Help with modules, development, configuration, and business processes. "
     "When the user shares a file (Excel, CSV, PDF), read it carefully and answer their question "
@@ -410,6 +443,18 @@ async def login_page():
 @app.get("/signup")
 async def signup_page():
     return FileResponse("login.html")
+
+@app.get("/architecture.html")
+async def architecture_page():
+    return FileResponse("architecture.html")
+
+@app.get("/architecture.xlsx")
+async def architecture_excel():
+    return FileResponse(
+        "architecture.xlsx",
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        filename="Odoo_AI_Architecture.xlsx",
+    )
 
 @app.get("/config")
 async def get_config():
@@ -607,6 +652,8 @@ async def odoo_connect(req: OdooConnectRequest):
             "username": req.username,
             "version": client.server_version,
         }
+        # Build schema index in background (non-blocking)
+        schema_indexer.build_for_session(sid, client)
         return {
             "session_id": sid,
             "db": req.db,
@@ -631,6 +678,7 @@ async def check_session(session_id: str):
 async def logout(body: dict):
     sid = body.get("session_id", "")
     sessions.pop(sid, None)
+    schema_indexer.drop_session(sid)
     return {"ok": True}
 
 
@@ -857,6 +905,7 @@ async def chat(req: ChatRequest):
             return json.dumps({"t": "c", "v": f"\n\n⚠️ Error: {msg}"}) + "\n"
 
         ACTION_ICONS = {
+            "odoo_schema_search": "🧠",
             "odoo_search": "🔍", "odoo_count": "🔢", "odoo_fields": "📋",
             "odoo_create": "➕", "odoo_write": "✏️", "odoo_unlink": "🗑️",
             "odoo_action": "⚡",
@@ -936,29 +985,53 @@ async def chat(req: ChatRequest):
                                 })
                                 continue
 
-                        model_name = args.get("model", fn)
                         icon = ACTION_ICONS.get(fn, "🔧")
 
-                        if fn == "odoo_action":
+                        if fn == "odoo_schema_search":
+                            model_name = args.get("query", "")[:50]
+                            verb = "Schema search:"
+                        elif fn == "odoo_action":
+                            model_name = args.get("model", fn)
                             verb = f"Calling {args.get('method', '?')} on"
                         elif fn == "odoo_create":
+                            model_name = args.get("model", fn)
                             verb = "Creating in"
                         elif fn == "odoo_write":
+                            model_name = args.get("model", fn)
                             verb = "Updating"
                         elif fn == "odoo_unlink":
+                            model_name = args.get("model", fn)
                             verb = "Deleting from"
                         elif fn == "odoo_count":
+                            model_name = args.get("model", fn)
                             verb = "Counting"
                         elif fn == "odoo_fields":
+                            model_name = args.get("model", fn)
                             verb = "Inspecting"
                         else:
+                            model_name = args.get("model", fn)
                             verb = "Querying"
 
                         yield status(f"{icon} {verb} {model_name}…")
 
                         # ── Execute tool safely ────────────────────────────
                         try:
-                            data = run_odoo_tool(fn, args, odoo)
+                            if fn == "odoo_schema_search":
+                                idx = schema_indexer.get_index(req.session_id or "")
+                                if idx and idx.is_ready:
+                                    results = idx.search(
+                                        args.get("query", ""),
+                                        args.get("top_k", 5),
+                                    )
+                                    data = {"results": results, "count": len(results)}
+                                else:
+                                    data = {
+                                        "results": [],
+                                        "status": "index_building",
+                                        "message": "Schema index is still building. Use odoo_search on ir.model as fallback.",
+                                    }
+                            else:
+                                data = run_odoo_tool(fn, args, odoo)
                             if isinstance(data, list):
                                 yield status(f"✅ {model_name}: {len(data)} record(s)")
                             elif isinstance(data, dict) and "id" in data:

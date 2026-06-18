@@ -1,0 +1,679 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>System Architecture — Odoo AI Assistant</title>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+<style>
+  :root {
+    --ui:      #3B82F6;
+    --api:     #8B5CF6;
+    --ai:      #F59E0B;
+    --odoo:    #10B981;
+    --llama:   #EF4444;
+    --schema:  #06B6D4;
+    --store:   #6366F1;
+    --bg:      #0F172A;
+    --card:    #1E293B;
+    --border:  #334155;
+    --text:    #E2E8F0;
+    --muted:   #94A3B8;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: 'Segoe UI', system-ui, sans-serif; padding: 32px 24px; }
+
+  h1 { text-align: center; font-size: 2rem; font-weight: 800; margin-bottom: 4px; }
+  .subtitle { text-align: center; color: var(--muted); margin-bottom: 40px; font-size: 0.95rem; }
+
+  /* ── Section ── */
+  .section { margin-bottom: 48px; }
+  .section-title {
+    font-size: 1.2rem; font-weight: 700; margin-bottom: 20px;
+    padding: 10px 18px; border-radius: 8px;
+    display: inline-flex; align-items: center; gap: 10px;
+  }
+
+  /* ── Legend ── */
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 36px; justify-content: center; }
+  .legend-item { display: flex; align-items: center; gap: 8px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 8px 14px; font-size: 0.85rem; }
+  .dot { width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0; }
+
+  /* ── Component boxes ── */
+  .component {
+    border-radius: 12px; padding: 16px 20px;
+    border: 2px solid; margin-bottom: 0;
+    position: relative;
+  }
+  .component-title { font-weight: 700; font-size: 1rem; margin-bottom: 6px; }
+  .component-sub { font-size: 0.8rem; color: var(--muted); margin-bottom: 8px; }
+  .tag { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 0.72rem; font-weight: 600; margin-right: 4px; margin-top: 4px; }
+
+  /* Colors per layer */
+  .c-ui     { border-color: var(--ui);     background: #1e3a5f22; }
+  .c-api    { border-color: var(--api);    background: #4c1d9522; }
+  .c-ai     { border-color: var(--ai);     background: #78350f22; }
+  .c-odoo   { border-color: var(--odoo);   background: #064e3b22; }
+  .c-llama  { border-color: var(--llama);  background: #7f1d1d22; }
+  .c-schema { border-color: var(--schema); background: #0e7490  22; }
+  .c-store  { border-color: var(--store);  background: #312e8122; }
+
+  .t-ui     { background: var(--ui);     color: #fff; }
+  .t-api    { background: var(--api);    color: #fff; }
+  .t-ai     { background: var(--ai);     color: #000; }
+  .t-odoo   { background: var(--odoo);   color: #fff; }
+  .t-llama  { background: var(--llama);  color: #fff; }
+  .t-schema { background: var(--schema); color: #000; }
+  .t-store  { background: var(--store);  color: #fff; }
+
+  /* ── Grid layouts ── */
+  .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+
+  /* ── Arrow ── */
+  .arrow-row { display: flex; align-items: center; gap: 0; margin: 12px 0; }
+  .arrow-label { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 6px 14px; font-size: 0.82rem; flex: 1; }
+  .arrow { color: var(--muted); font-size: 1.4rem; margin: 0 8px; }
+
+  /* ── Flow steps ── */
+  .flow-wrap { display: flex; flex-direction: column; gap: 0; }
+  .flow-step {
+    display: flex; align-items: flex-start; gap: 16px;
+    position: relative; padding-bottom: 0;
+  }
+  .step-left { display: flex; flex-direction: column; align-items: center; }
+  .step-num {
+    width: 36px; height: 36px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 800; font-size: 0.9rem; flex-shrink: 0;
+    z-index: 1; position: relative;
+  }
+  .step-line { width: 2px; flex: 1; min-height: 24px; background: var(--border); }
+  .step-body { flex: 1; background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 18px; margin-bottom: 16px; }
+  .step-body h4 { font-size: 0.95rem; font-weight: 700; margin-bottom: 4px; }
+  .step-body p  { font-size: 0.82rem; color: var(--muted); line-height: 1.5; }
+  .step-body code { background: #0f172a; color: #7dd3fc; padding: 1px 6px; border-radius: 4px; font-size: 0.78rem; }
+
+  /* ── Mermaid override ── */
+  .mermaid { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 24px; overflow-x: auto; }
+  .mermaid svg { max-width: 100%; height: auto; }
+
+  /* ── Table ── */
+  table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+  th { background: var(--border); padding: 10px 14px; text-align: left; font-weight: 700; }
+  td { padding: 9px 14px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  tr:last-child td { border-bottom: none; }
+  tr:hover td { background: #ffffff08; }
+
+  /* ── File list ── */
+  .file-list { display: flex; flex-direction: column; gap: 8px; }
+  .file-item { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 12px 16px; display: flex; gap: 14px; align-items: flex-start; }
+  .file-name { font-family: monospace; font-size: 0.85rem; color: #7dd3fc; min-width: 200px; }
+  .file-desc { font-size: 0.82rem; color: var(--muted); line-height: 1.5; }
+
+  hr { border: none; border-top: 1px solid var(--border); margin: 36px 0; }
+
+  @media (max-width: 600px) {
+    body { padding: 16px 12px; }
+    h1 { font-size: 1.4rem; }
+  }
+</style>
+</head>
+<body>
+
+<h1>🧠 Odoo AI Assistant — System Architecture</h1>
+<p class="subtitle">CognitiveForce · Full Stack Architecture Reference · 2026</p>
+
+<!-- ── LEGEND ── -->
+<div class="legend">
+  <div class="legend-item"><div class="dot" style="background:var(--ui)"></div> UI / Browser</div>
+  <div class="legend-item"><div class="dot" style="background:var(--api)"></div> FastAPI Backend</div>
+  <div class="legend-item"><div class="dot" style="background:var(--ai)"></div> DeepSeek AI</div>
+  <div class="legend-item"><div class="dot" style="background:var(--schema)"></div> LlamaIndex Schema RAG</div>
+  <div class="legend-item"><div class="dot" style="background:var(--llama)"></div> LlamaParse (Files)</div>
+  <div class="legend-item"><div class="dot" style="background:var(--odoo)"></div> Odoo ERP</div>
+  <div class="legend-item"><div class="dot" style="background:var(--store)"></div> Storage / Logs</div>
+</div>
+
+<!-- ═══════════════════════════════════════════════════ -->
+<!-- 1. COMPONENT OVERVIEW                              -->
+<!-- ═══════════════════════════════════════════════════ -->
+<div class="section">
+  <div class="section-title" style="background:#1e3a5f44;color:var(--ui)">📦 1 — Components & Technologies</div>
+  <div class="grid-3">
+
+    <div class="component c-ui">
+      <div class="component-title" style="color:var(--ui)">🖥️ Browser UI</div>
+      <div class="component-sub">index.html · login.html · static/</div>
+      <p style="font-size:0.82rem;color:var(--muted)">User interface — chat window, file upload, Odoo connect form. Streams AI response in real-time via NDJSON.</p>
+      <div><span class="tag t-ui">HTML/CSS/JS</span><span class="tag t-ui">EventSource</span><span class="tag t-ui">Fetch API</span></div>
+    </div>
+
+    <div class="component c-api">
+      <div class="component-title" style="color:var(--api)">⚡ FastAPI Server</div>
+      <div class="component-sub">app.py · uvicorn · port 8765</div>
+      <p style="font-size:0.82rem;color:var(--muted)">Main backend. Handles login, session, file upload, chat. Streams AI tokens to browser via StreamingResponse (NDJSON).</p>
+      <div><span class="tag t-api">FastAPI</span><span class="tag t-api">Python 3.12</span><span class="tag t-api">uvicorn</span><span class="tag t-api">StreamingResponse</span></div>
+    </div>
+
+    <div class="component c-ai">
+      <div class="component-title" style="color:var(--ai)">🤖 DeepSeek AI</div>
+      <div class="component-sub">deepseek-reasoner · API</div>
+      <p style="font-size:0.82rem;color:var(--muted)">Main LLM. Reads user prompt + system prompt, decides which Odoo tool to call, returns structured tool calls or final answer.</p>
+      <div><span class="tag t-ai">Tool Calling</span><span class="tag t-ai">Streaming</span><span class="tag t-ai">deepseek-reasoner</span></div>
+    </div>
+
+    <div class="component c-schema">
+      <div class="component-title" style="color:var(--schema)">🧠 LlamaIndex Schema RAG</div>
+      <div class="component-sub">schema_indexer.py · VectorStoreIndex</div>
+      <p style="font-size:0.82rem;color:var(--muted)">Indexes ALL Odoo models + fields at connect time. AI queries it with natural language to find the right model name without XML-RPC calls.</p>
+      <div><span class="tag t-schema">llama-index-core</span><span class="tag t-schema">HuggingFace Embed</span><span class="tag t-schema">all-MiniLM-L6-v2</span></div>
+    </div>
+
+    <div class="component c-llama">
+      <div class="component-title" style="color:var(--llama)">📄 LlamaParse</div>
+      <div class="component-sub">LlamaCloud API · Image/PDF/DOCX</div>
+      <p style="font-size:0.82rem;color:var(--muted)">Extracts text from uploaded images, PDFs, DOCX files. Converts to markdown so AI can read bills, invoices, documents.</p>
+      <div><span class="tag t-llama">llama-parse</span><span class="tag t-llama">aload_data()</span><span class="tag t-llama">Markdown output</span></div>
+    </div>
+
+    <div class="component c-odoo">
+      <div class="component-title" style="color:var(--odoo)">🟢 Odoo ERP</div>
+      <div class="component-sub">odoo_client.py · XML-RPC</div>
+      <p style="font-size:0.82rem;color:var(--muted)">Live Odoo database. OdooClient wraps XML-RPC calls for search, create, write, delete, actions. Supports any Odoo version.</p>
+      <div><span class="tag t-odoo">XML-RPC</span><span class="tag t-odoo">xmlrpc.client</span><span class="tag t-odoo">models.execute_kw</span></div>
+    </div>
+
+    <div class="component c-store">
+      <div class="component-title" style="color:var(--store)">💾 Storage & Logs</div>
+      <div class="component-sub">sessions_data/ · logs/ · downloads/</div>
+      <p style="font-size:0.82rem;color:var(--muted)">JSON session files, conversation trace logs (traces.jsonl), exported CSV files available for download.</p>
+      <div><span class="tag t-store">NDJSON traces</span><span class="tag t-store">JSON sessions</span><span class="tag t-store">CSV exports</span></div>
+    </div>
+
+    <div class="component c-api">
+      <div class="component-title" style="color:var(--api)">🔐 Auth & Sessions</div>
+      <div class="component-sub">users.json · UUID session tokens</div>
+      <p style="font-size:0.82rem;color:var(--muted)">Login with username/password (users.json). Each Odoo connection gets a UUID session_id stored in memory. Persisted across page reload via localStorage.</p>
+      <div><span class="tag t-api">JWT-less</span><span class="tag t-api">UUID sessions</span><span class="tag t-api">localStorage</span></div>
+    </div>
+
+  </div>
+</div>
+
+<hr>
+
+<!-- ═══════════════════════════════════════════════════ -->
+<!-- 2. USER PROMPT FLOW                                -->
+<!-- ═══════════════════════════════════════════════════ -->
+<div class="section">
+  <div class="section-title" style="background:#78350f33;color:var(--ai)">💬 2 — User Prompt Flow (Start → Answer)</div>
+
+  <div class="flow-wrap">
+
+    <div class="flow-step">
+      <div class="step-left">
+        <div class="step-num" style="background:var(--ui);color:#fff">1</div>
+        <div class="step-line"></div>
+      </div>
+      <div class="step-body">
+        <h4 style="color:var(--ui)">User types message in browser</h4>
+        <p>User writes: <code>"Show me all vendor bills above 10,000 AED"</code><br>
+        Browser collects: message text + any uploaded file + session_id<br>
+        Sends <code>POST /chat</code> with JSON body to FastAPI.</p>
+      </div>
+    </div>
+
+    <div class="flow-step">
+      <div class="step-left">
+        <div class="step-num" style="background:var(--api);color:#fff">2</div>
+        <div class="step-line"></div>
+      </div>
+      <div class="step-body">
+        <h4 style="color:var(--api)">FastAPI receives request</h4>
+        <p><code>/chat</code> endpoint validates session_id → loads OdooClient from session store.<br>
+        Chooses system prompt: <code>SYSTEM_WITH_ODOO</code> (if Odoo connected) or <code>SYSTEM_PLAIN</code>.<br>
+        Builds base message list: <code>[system, ...history, user_message]</code><br>
+        Returns a <code>StreamingResponse</code> — browser starts receiving tokens immediately.</p>
+      </div>
+    </div>
+
+    <div class="flow-step">
+      <div class="step-left">
+        <div class="step-num" style="background:var(--ai);color:#000">3</div>
+        <div class="step-line"></div>
+      </div>
+      <div class="step-body">
+        <h4 style="color:var(--ai)">DeepSeek LLM processes prompt</h4>
+        <p>FastAPI calls <code>DeepSeek API /chat/completions</code> with all 9 tools available.<br>
+        DeepSeek reads system prompt + user question → decides: "I need to call <code>odoo_search</code>"<br>
+        Returns JSON with <code>finish_reason: "tool_calls"</code> + the tool name + args to use.</p>
+      </div>
+    </div>
+
+    <div class="flow-step">
+      <div class="step-left">
+        <div class="step-num" style="background:var(--ai);color:#000">4</div>
+        <div class="step-line"></div>
+      </div>
+      <div class="step-body">
+        <h4 style="color:var(--ai)">Tool calling loop (up to 40 iterations)</h4>
+        <p>FastAPI reads the tool call → executes it against Odoo (or Schema Index) → sends result back to DeepSeek.<br>
+        DeepSeek may call more tools. Loop continues until <code>finish_reason: "stop"</code>.<br>
+        Each tool call step streams a status to browser: <code>🔍 Querying account.move…</code></p>
+      </div>
+    </div>
+
+    <div class="flow-step">
+      <div class="step-left">
+        <div class="step-num" style="background:var(--odoo);color:#fff">5</div>
+        <div class="step-line"></div>
+      </div>
+      <div class="step-body">
+        <h4 style="color:var(--odoo)">Odoo data returned</h4>
+        <p>OdooClient calls Odoo via XML-RPC: <code>models.execute_kw("account.move", "search_read", [[["move_type","=","in_invoice"],["amount_total","&gt;",10000]]], {fields:[...]})</code><br>
+        Returns list of matching records as Python dicts → serialized as JSON → sent to DeepSeek.</p>
+      </div>
+    </div>
+
+    <div class="flow-step">
+      <div class="step-left">
+        <div class="step-num" style="background:var(--api);color:#fff">6</div>
+        <div class="step-line"></div>
+      </div>
+      <div class="step-body">
+        <h4 style="color:var(--api)">DeepSeek formats final answer → streamed to browser</h4>
+        <p>DeepSeek gets data → writes a clean, formatted markdown reply (table, bullets).<br>
+        FastAPI streams it in 40-char chunks: <code>{"t":"c","v":"here is the..."}</code><br>
+        Browser appends each chunk to the chat bubble in real-time.<br>
+        End marker: <code>{"t":"e"}</code> — browser stops spinner.</p>
+      </div>
+    </div>
+
+    <div class="flow-step">
+      <div class="step-left">
+        <div class="step-num" style="background:var(--store);color:#fff">7</div>
+      </div>
+      <div class="step-body">
+        <h4 style="color:var(--store)">Trace saved to logs/traces.jsonl</h4>
+        <p>Full conversation trace written: session_id, prompt, each tool call + result summary, total steps, status (success/error/limit_reached).<br>
+        Admin can view at <code>/admin/traces</code>.</p>
+      </div>
+    </div>
+
+  </div>
+</div>
+
+<hr>
+
+<!-- ═══════════════════════════════════════════════════ -->
+<!-- 3. HOW ODOO MODELS ARE LOADED (SCHEMA RAG)         -->
+<!-- ═══════════════════════════════════════════════════ -->
+<div class="section">
+  <div class="section-title" style="background:#0e749022;color:var(--schema)">🧠 3 — Odoo Model Discovery (Schema RAG)</div>
+
+  <div class="grid-2">
+    <div>
+      <div class="flow-wrap">
+
+        <div class="flow-step">
+          <div class="step-left">
+            <div class="step-num" style="background:var(--odoo);color:#fff">1</div>
+            <div class="step-line"></div>
+          </div>
+          <div class="step-body">
+            <h4 style="color:var(--odoo)">User connects to Odoo</h4>
+            <p><code>POST /connect</code> with URL, DB, username, password.<br>
+            OdooClient authenticates via XML-RPC <code>common.authenticate()</code> → gets uid.</p>
+          </div>
+        </div>
+
+        <div class="flow-step">
+          <div class="step-left">
+            <div class="step-num" style="background:var(--schema);color:#000">2</div>
+            <div class="step-line"></div>
+          </div>
+          <div class="step-body">
+            <h4 style="color:var(--schema)">Background indexing starts</h4>
+            <p><code>schema_indexer.build_for_session(sid, client)</code> → background thread.<br>
+            Does NOT block the connect response — user can chat immediately.</p>
+          </div>
+        </div>
+
+        <div class="flow-step">
+          <div class="step-left">
+            <div class="step-num" style="background:var(--schema);color:#000">3</div>
+            <div class="step-line"></div>
+          </div>
+          <div class="step-body">
+            <h4 style="color:var(--schema)">Fetch all models + fields (2 XML-RPC calls)</h4>
+            <p><code>ir.model</code> → all non-transient models (up to 2000)<br>
+            <code>ir.model.fields</code> → all stored fields (up to 20,000)<br>
+            Fields grouped by model_id. Each model gets up to 40 fields.</p>
+          </div>
+        </div>
+
+        <div class="flow-step">
+          <div class="step-left">
+            <div class="step-num" style="background:var(--schema);color:#000">4</div>
+            <div class="step-line"></div>
+          </div>
+          <div class="step-body">
+            <h4 style="color:var(--schema)">Build LlamaIndex VectorStoreIndex</h4>
+            <p>One <code>Document</code> per model: model name + label + description + all fields.<br>
+            Embedded using <code>all-MiniLM-L6-v2</code> (91MB, local, no API cost).<br>
+            Stored in memory per session. Log: <code>[SchemaIndex] Ready — N models, M fields</code></p>
+          </div>
+        </div>
+
+        <div class="flow-step">
+          <div class="step-left">
+            <div class="step-num" style="background:var(--ai);color:#000">5</div>
+          </div>
+          <div class="step-body">
+            <h4 style="color:var(--ai)">AI calls odoo_schema_search</h4>
+            <p>When AI needs an unfamiliar model: <code>odoo_schema_search("purchase requisition")</code><br>
+            → VectorIndexRetriever finds top-5 matching models.<br>
+            → Returns: <code>[{model: "purchase.requisition.custom", label: "Purchase Requisition", fields: [...]}]</code><br>
+            → AI uses exact model name in next <code>odoo_search</code> call. Zero guessing.</p>
+          </div>
+        </div>
+
+      </div>
+    </div>
+
+    <!-- Schema RAG visual -->
+    <div>
+      <div class="mermaid">
+graph TD
+    A[User Connects to Odoo] -->|POST /connect| B[FastAPI: Create Session]
+    B --> C[Background Thread Starts]
+    C --> D[Fetch ir.model - 2000 models]
+    D --> E[Fetch ir.model.fields - 20k fields]
+    E --> F[Build LlamaIndex Documents]
+    F --> G[Embed with all-MiniLM-L6-v2]
+    G --> H[(VectorStoreIndex in Memory)]
+
+    I[AI: needs custom model] -->|odoo_schema_search query| J[VectorIndexRetriever]
+    H --> J
+    J --> K[Top-5 Matching Models + Fields]
+    K --> L[AI uses exact model name]
+    L --> M[odoo_search / odoo_create]
+
+    style A fill:#10B981,color:#fff
+    style B fill:#8B5CF6,color:#fff
+    style C fill:#8B5CF6,color:#fff
+    style D fill:#10B981,color:#fff
+    style E fill:#10B981,color:#fff
+    style F fill:#06B6D4,color:#000
+    style G fill:#06B6D4,color:#000
+    style H fill:#6366F1,color:#fff
+    style I fill:#F59E0B,color:#000
+    style J fill:#06B6D4,color:#000
+    style K fill:#06B6D4,color:#000
+    style L fill:#F59E0B,color:#000
+    style M fill:#10B981,color:#fff
+      </div>
+    </div>
+  </div>
+</div>
+
+<hr>
+
+<!-- ═══════════════════════════════════════════════════ -->
+<!-- 4. HOW QUERIES ARE TRIGGERED (TOOL LOOP)           -->
+<!-- ═══════════════════════════════════════════════════ -->
+<div class="section">
+  <div class="section-title" style="background:#78350f33;color:var(--ai)">⚙️ 4 — Tool Calling Loop (How Queries Trigger)</div>
+
+  <div class="mermaid">
+sequenceDiagram
+    participant U as 🧑 User
+    participant F as ⚡ FastAPI
+    participant D as 🤖 DeepSeek
+    participant S as 🧠 Schema RAG
+    participant O as 🟢 Odoo XML-RPC
+
+    U->>F: POST /chat {message, session_id}
+    F->>F: Load system prompt + history
+    F->>D: POST /chat/completions {messages, tools:[9 tools]}
+
+    loop Tool Calling (max 40 iterations)
+        D-->>F: {finish_reason:"tool_calls", tool_calls:[{name, args}]}
+        F->>F: Stream status to browser 🔍 Querying...
+
+        alt odoo_schema_search
+            F->>S: search(query, top_k=5)
+            S-->>F: [{model, label, fields}...]
+        else odoo_search / odoo_count / odoo_fields
+            F->>O: models.execute_kw(model, method, args)
+            O-->>F: records / count / fields
+        else odoo_create / odoo_write / odoo_unlink
+            F->>O: models.execute_kw(model, create/write/unlink, vals)
+            O-->>F: id / True
+        else odoo_action
+            F->>O: models.execute_kw(model, method_name, ids)
+            O-->>F: result
+        else odoo_export
+            F->>O: search_read(model, domain, fields)
+            O-->>F: records
+            F->>F: Write CSV to downloads/
+        end
+
+        F->>D: Append tool result to messages
+        D->>D: Analyze result, decide next step
+    end
+
+    D-->>F: {finish_reason:"stop", content:"Final answer..."}
+    F->>U: Stream chunks {"t":"c","v":"..."} 40 chars at a time
+    F->>U: {"t":"e"} ← END marker
+    F->>F: Write trace to logs/traces.jsonl
+  </div>
+</div>
+
+<hr>
+
+<!-- ═══════════════════════════════════════════════════ -->
+<!-- 5. ALL 9 TOOLS                                     -->
+<!-- ═══════════════════════════════════════════════════ -->
+<div class="section">
+  <div class="section-title" style="background:#4c1d9533;color:var(--api)">🔧 5 — All 9 AI Tools</div>
+  <table>
+    <tr>
+      <th>Tool</th><th>What it does</th><th>Odoo Call</th><th>When AI uses it</th>
+    </tr>
+    <tr>
+      <td><span class="tag t-schema">🧠 odoo_schema_search</span></td>
+      <td>Semantic search on all Odoo models + fields</td>
+      <td>LlamaIndex VectorStore (no Odoo call)</td>
+      <td>Unknown or custom model — find exact model name first</td>
+    </tr>
+    <tr>
+      <td><span class="tag t-odoo">🔍 odoo_search</span></td>
+      <td>Fetch records with domain filter + fields</td>
+      <td><code>search_read(model, domain, fields, limit)</code></td>
+      <td>Read any data — invoices, partners, products, orders</td>
+    </tr>
+    <tr>
+      <td><span class="tag t-odoo">🔢 odoo_count</span></td>
+      <td>Count records matching domain</td>
+      <td><code>search_count(model, domain)</code></td>
+      <td>"How many invoices?" — fast count without fetching</td>
+    </tr>
+    <tr>
+      <td><span class="tag t-odoo">📋 odoo_fields</span></td>
+      <td>List all fields of a model with types</td>
+      <td><code>fields_get(model)</code></td>
+      <td>Before create/write on unfamiliar model</td>
+    </tr>
+    <tr>
+      <td><span class="tag t-odoo">➕ odoo_create</span></td>
+      <td>Create a new record</td>
+      <td><code>create(model, values)</code></td>
+      <td>Create invoice, bill, order, partner, etc.</td>
+    </tr>
+    <tr>
+      <td><span class="tag t-odoo">✏️ odoo_write</span></td>
+      <td>Update existing records by ID</td>
+      <td><code>write(model, ids, values)</code></td>
+      <td>Update partner email, product price, etc.</td>
+    </tr>
+    <tr>
+      <td><span class="tag t-odoo">🗑️ odoo_unlink</span></td>
+      <td>Delete records permanently</td>
+      <td><code>unlink(model, ids)</code></td>
+      <td>Delete draft records (user must confirm)</td>
+    </tr>
+    <tr>
+      <td><span class="tag t-odoo">⚡ odoo_action</span></td>
+      <td>Call workflow method on records</td>
+      <td><code>execute_kw(model, method, ids)</code></td>
+      <td>Confirm invoice (action_post), validate delivery, etc.</td>
+    </tr>
+    <tr>
+      <td><span class="tag t-odoo">📥 odoo_export</span></td>
+      <td>Export records as CSV file</td>
+      <td><code>search_read</code> → write CSV → /download/</td>
+      <td>"Export all invoices to Excel/CSV"</td>
+    </tr>
+  </table>
+</div>
+
+<hr>
+
+<!-- ═══════════════════════════════════════════════════ -->
+<!-- 6. FILE UPLOAD FLOW                                -->
+<!-- ═══════════════════════════════════════════════════ -->
+<div class="section">
+  <div class="section-title" style="background:#7f1d1d33;color:var(--llama)">📄 6 — File / Image Upload Flow</div>
+  <div class="mermaid">
+graph LR
+    A[User uploads file] --> B{File type?}
+    B -->|Image JPG/PNG| C[LlamaParse API]
+    B -->|PDF| C
+    B -->|DOCX| C
+    B -->|Excel XLSX| D[openpyxl / parse]
+    B -->|CSV| E[csv.reader / parse]
+
+    C -->|Markdown text| F[Inject into user message]
+    D --> F
+    E --> F
+
+    F --> G[DeepSeek reads extracted text]
+    G --> H{User asked to create?}
+    H -->|Yes - create/save/record| I[Create in Odoo]
+    H -->|No - just read/show| J[Display data to user]
+
+    style A fill:#EF4444,color:#fff
+    style C fill:#EF4444,color:#fff
+    style D fill:#8B5CF6,color:#fff
+    style E fill:#8B5CF6,color:#fff
+    style F fill:#F59E0B,color:#000
+    style G fill:#F59E0B,color:#000
+    style I fill:#10B981,color:#fff
+    style J fill:#3B82F6,color:#fff
+  </div>
+  <div style="margin-top:14px;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px 18px;font-size:0.83rem;color:var(--muted)">
+    ⚠️ <strong style="color:var(--llama)">FILE READ RULE (CRITICAL):</strong>
+    If user says "read this" / "show data" → AI only DISPLAYS. Never creates in Odoo unless user explicitly says "create", "save", "book", "enter", "record this in Odoo".
+  </div>
+</div>
+
+<hr>
+
+<!-- ═══════════════════════════════════════════════════ -->
+<!-- 7. FILE STRUCTURE                                  -->
+<!-- ═══════════════════════════════════════════════════ -->
+<div class="section">
+  <div class="section-title" style="background:#31288133;color:var(--store)">📁 7 — File Structure</div>
+  <div class="file-list">
+    <div class="file-item">
+      <span class="file-name">app.py</span>
+      <span class="file-desc">Main FastAPI application. All endpoints (/chat, /connect, /upload, /download, /admin/traces). Tool calling loop. Streaming. System prompt. Trace logger.</span>
+    </div>
+    <div class="file-item">
+      <span class="file-name">schema_indexer.py</span>
+      <span class="file-desc">LlamaIndex Schema RAG module. Builds VectorStoreIndex from ir.model + ir.model.fields at connect time. odoo_schema_search tool backend. Per-session index registry.</span>
+    </div>
+    <div class="file-item">
+      <span class="file-name">odoo_client.py</span>
+      <span class="file-desc">Thin XML-RPC wrapper. OdooClient class with: search_read, count, fields_get, create, write, unlink, call_method. Timeout handling. Auth via common.authenticate().</span>
+    </div>
+    <div class="file-item">
+      <span class="file-name">server.py</span>
+      <span class="file-desc">Legacy MCP server (FastMCP). Simple chat tool via DeepSeek. Not the main app — kept for MCP client compatibility.</span>
+    </div>
+    <div class="file-item">
+      <span class="file-name">index.html</span>
+      <span class="file-desc">Main chat UI. Real-time streaming, file upload, Odoo connect form, conversation history, markdown rendering.</span>
+    </div>
+    <div class="file-item">
+      <span class="file-name">login.html</span>
+      <span class="file-desc">Login page. Auth against users.json. Sets session cookie for app access.</span>
+    </div>
+    <div class="file-item">
+      <span class="file-name">.env</span>
+      <span class="file-desc">Configuration: DEEPSEEK_API_KEY, DEEPSEEK_MODEL, LLAMA_CLOUD_API_KEY, SERVER_PORT, ALLOW_MUTATIONS, BLOCKED_MODELS, ODOO_* defaults.</span>
+    </div>
+    <div class="file-item">
+      <span class="file-name">users.json</span>
+      <span class="file-desc">User accounts for login. Username + hashed (or plain) password. Admin flag.</span>
+    </div>
+    <div class="file-item">
+      <span class="file-name">logs/traces.jsonl</span>
+      <span class="file-desc">One JSON per line. Each conversation trace: trace_id, session_id, prompt, steps[], tool calls, status. Viewable at /admin/traces.</span>
+    </div>
+    <div class="file-item">
+      <span class="file-name">sessions_data/</span>
+      <span class="file-desc">Persistent session files (JSON). Allows chat history to survive server restart.</span>
+    </div>
+    <div class="file-item">
+      <span class="file-name">downloads/</span>
+      <span class="file-desc">CSV export files. Served via /download/{filename}. Created by odoo_export tool.</span>
+    </div>
+  </div>
+</div>
+
+<hr>
+
+<!-- ═══════════════════════════════════════════════════ -->
+<!-- 8. NDJSON STREAMING PROTOCOL                       -->
+<!-- ═══════════════════════════════════════════════════ -->
+<div class="section">
+  <div class="section-title" style="background:#1e3a5f44;color:var(--ui)">📡 8 — Streaming Protocol (Browser ↔ Server)</div>
+  <div class="grid-3">
+    <div class="component c-api">
+      <div class="component-title" style="color:var(--api)">Status Message</div>
+      <div style="font-family:monospace;font-size:0.82rem;color:#7dd3fc;margin-top:8px">{"t": "s", "m": "🔍 Querying account.move…"}</div>
+      <p style="font-size:0.8rem;color:var(--muted);margin-top:8px">Shows spinner + status text while AI is working. Browser shows this in the thinking bar.</p>
+    </div>
+    <div class="component c-ui">
+      <div class="component-title" style="color:var(--ui)">Content Chunk</div>
+      <div style="font-family:monospace;font-size:0.82rem;color:#7dd3fc;margin-top:8px">{"t": "c", "v": "Here are the vendor"}</div>
+      <p style="font-size:0.8rem;color:var(--muted);margin-top:8px">40-character text chunk. Browser appends to chat bubble. Creates real-time typing effect.</p>
+    </div>
+    <div class="component c-store">
+      <div class="component-title" style="color:var(--store)">End Marker</div>
+      <div style="font-family:monospace;font-size:0.82rem;color:#7dd3fc;margin-top:8px">{"t": "e"}</div>
+      <p style="font-size:0.8rem;color:var(--muted);margin-top:8px">Stream complete. Browser stops spinner, renders final markdown, enables input again.</p>
+    </div>
+  </div>
+</div>
+
+<script>
+  mermaid.initialize({
+    startOnLoad: true,
+    theme: 'dark',
+    themeVariables: {
+      background: '#1E293B',
+      primaryColor: '#8B5CF6',
+      primaryTextColor: '#E2E8F0',
+      primaryBorderColor: '#334155',
+      lineColor: '#94A3B8',
+      secondaryColor: '#1E293B',
+      tertiaryColor: '#0F172A',
+    }
+  });
+</script>
+</body>
+</html>

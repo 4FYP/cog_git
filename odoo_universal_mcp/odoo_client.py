@@ -1,5 +1,4 @@
 import xmlrpc.client
-import urllib.parse
 
 
 def _clean_fault(fault: xmlrpc.client.Fault) -> str:
@@ -16,42 +15,15 @@ def _clean_fault(fault: xmlrpc.client.Fault) -> str:
     return lines[-1] if lines else msg
 
 
-class _TimeoutTransport(xmlrpc.client.SafeTransport):
-    def __init__(self, timeout=15, use_https=True):
-        super().__init__()
-        self._timeout = timeout
-        self._use_https = use_https
-
-    def make_connection(self, host):
-        conn = super().make_connection(host)
-        conn.timeout = self._timeout
-        return conn
-
-
-class _TimeoutHTTPTransport(xmlrpc.client.Transport):
-    def __init__(self, timeout=15):
-        super().__init__()
-        self._timeout = timeout
-
-    def make_connection(self, host):
-        conn = super().make_connection(host)
-        conn.timeout = self._timeout
-        return conn
-
-
-def _make_proxy(url: str, timeout: int = 15) -> xmlrpc.client.ServerProxy:
-    parsed = urllib.parse.urlparse(url)
-    transport = _TimeoutTransport(timeout) if parsed.scheme == "https" else _TimeoutHTTPTransport(timeout)
-    return xmlrpc.client.ServerProxy(url, transport=transport, allow_none=True)
-
-
 class OdooClient:
-    def __init__(self, url: str, db: str, username: str, password: str, timeout: int = 15):
+    def __init__(self, url: str, db: str, username: str, password: str):
         self.url = url.rstrip("/")
         self.db = db
         self.password = password
 
-        common = _make_proxy(f"{self.url}/xmlrpc/2/common", timeout)
+        common = xmlrpc.client.ServerProxy(
+            f"{self.url}/xmlrpc/2/common", allow_none=True
+        )
         info = common.version()
         self.server_version = info.get("server_version", "unknown")
 
@@ -59,7 +31,9 @@ class OdooClient:
         if not self.uid:
             raise PermissionError("Invalid credentials or database name")
 
-        self.models = _make_proxy(f"{self.url}/xmlrpc/2/object", timeout)
+        self.models = xmlrpc.client.ServerProxy(
+            f"{self.url}/xmlrpc/2/object", allow_none=True
+        )
 
     def _exec(self, model: str, method: str, args=None, kw=None):
         return self.models.execute_kw(
